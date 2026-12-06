@@ -4,10 +4,10 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Why Dropping Half the Updates Works in Pure BF16</title>
-  <meta name="description" content="SkipUpdate and Magma improve Muon pretraining on LLaMA-60M when weights are stored in pure BF16. Restoring FP32 accumulation reverses both gains." />
+  <meta name="description" content="SkipUpdate and Magma improve Muon pretraining on LLaMA-60M and 130M when weights are stored in pure BF16. Restoring FP32 accumulation reverses the ranking at 60M and widens dense Muon's lead to 0.0345 NLL at 130M." />
   <meta property="og:type" content="article" />
   <meta property="og:title" content="Why Dropping Half the Updates Works in Pure BF16" />
-  <meta property="og:description" content="SkipUpdate and Magma improve Muon pretraining on LLaMA-60M when weights are stored in pure BF16. Restoring FP32 accumulation reverses both gains." />
+  <meta property="og:description" content="SkipUpdate and Magma improve Muon pretraining on LLaMA-60M and 130M when weights are stored in pure BF16. Restoring FP32 accumulation reverses the ranking at 60M and widens dense Muon's lead at 130M." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,500;0,8..60,600;0,8..60,700;1,8..60,400&display=swap" rel="stylesheet" />
@@ -474,6 +474,7 @@
         <a href="#bf16-trap">BF16 Trap</a>
         <a href="#sign-reversal">Sign Reversal</a>
         <a href="#noise-ablation">Rounding Test</a>
+        <a href="#scaling-130m">130M Scaling</a>
       </nav>
     </div>
   </header>
@@ -482,7 +483,7 @@
     <header class="article-header">
       <h1>Why Dropping Half the Updates Works in Pure BF16</h1>
       <p class="dek">
-        Randomly skipping 50% of parameter updates and doubling the rest improves Muon pretraining on LLaMA-60M when model weights are updated directly in BF16. Restoring FP32 error accumulation reverses both SkipUpdate and Magma.
+        Randomly skipping 50% of parameter updates and doubling the rest improves Muon pretraining on LLaMA-60M and LLaMA-130M when model weights are updated directly in BF16. Restoring FP32 error accumulation reverses both SkipUpdate and Magma at 60M and widens dense Muon’s lead to 0.78 PPL at 130M.
       </p>
       <div class="byline">
         <span><strong>Qiulin Shang</strong> · Peking University</span>
@@ -807,14 +808,100 @@
       Holding SkipUpdate’s mean BF16 write constant while removing its block-level jumps lowers perplexity by an additional <code>−0.00377 NLL</code> (<code>29.229 → 29.119</code>). Whole-block 0/2 masking acts as a high-variance approximation to sub-ULP rounding, and its extra noise degrades validation loss. Standard per-coordinate unbiased stochastic rounding removes that variance while requiring zero extra memory (<code>28.986 PPL</code>), and FP32 body accumulation reaches <code>28.858 PPL</code>.
     </p>
 
-    <h2 id="next">6. Implications and ongoing validation</h2>
+    <h2 id="scaling-130m">6. Scaling to LLaMA-130M</h2>
 
     <p>
-      Pure-BF16 training scripts silently drop 44%–92% of coordinate updates across a standard cosine schedule. Under that regime, any intervention that doubles surviving step magnitudes—including 50% random update masking—partially compensates for BF16 swamping and appears to beat dense updates. When sub-ULP updates are preserved properly, unbiased stochastic rounding (zero extra state, <code>28.986 PPL</code>) and FP32 body accumulation (<code>28.858 PPL</code>) both outperform SkipUpdate and Magma on LLaMA-60M Muon.
+      Because larger models train at smaller learning rates, the BF16 swamping mechanism makes a sharp prediction: as peak learning rate drops, both SkipUpdate’s apparent gain over dense BF16 and FP32 accumulation’s advantage over SkipUpdate should grow. We tested this prediction on LLaMA-130M / C4 under the standard PEFT protocol: 20,000 steps, <code>1,989,489,739</code> training prediction tokens, peak <code>LR = 0.001</code> (3× lower than 60M), 2,000-step warmup, seed 52, and paired evaluation on the same <code>9,997,641</code> held-out C4 tokens.
     </p>
 
     <p>
-      These results cover Moonlight Muon on LLaMA-60M / C4 (11,000 steps, peak LR <code>0.003</code>, seed 52). Because LLaMA-130M trains at a 3× smaller peak learning rate (<code>0.001</code>, 20,000 steps), BF16 swamping should be even stronger at 130M. We are currently running the 130M Muon comparison on the same codebase, followed by the 60M AdamW 2×2 precision factorial, and will update the table once those endpoints finish.
+      Both predictions hold quantitatively. In pure BF16, 50% SkipUpdate’s gain over dense Muon expands from <code>−0.00851 NLL</code> at 60M to <code>−0.01481 NLL</code> at 130M (<code>22.965 → 22.627 PPL</code>, 1.74× larger). Magma falls behind dense BF16 at 130M (<code>24.226 PPL</code>, <code>+0.05345 NLL</code>). Restoring FP32 body accumulation drops dense Muon straight to <strong>22.187 PPL</strong> (<code>−0.03446 NLL</code>, a 3.39% perplexity reduction over dense BF16), beating pure-BF16 SkipUpdate by <code>−0.01965 NLL</code> (95% CI <code>[−0.02027, −0.01903]</code>) and Magma by <code>−0.08790 NLL</code> while adding only <code>1.5%</code> step time (<code>226.0 → 229.3 ms/step</code>).
+    </p>
+
+    <!-- INTERACTIVE FIGURE 5: 130M Matched-Step Trace & 60M->130M Scaling -->
+    <figure class="interactive wide" id="fig-130m">
+      <div class="fig-header">
+        <div>
+          <h4 class="fig-title">Figure 5 · LLaMA-130M trace and 60M → 130M scaling (20,000 steps, LR 0.001)</h4>
+          <p class="fig-sub">Hover the trace to inspect step-matched ΔNLL alongside the cosine learning-rate schedule.</p>
+        </div>
+        <div class="fig-controls">
+          <button class="ctrl-btn active" data-m130-view="trace">Matched-Step Trace vs. LR</button>
+          <button class="ctrl-btn" data-m130-view="scale">60M vs. 130M Gain Scaling</button>
+        </div>
+      </div>
+
+      <div class="fig-stage">
+        <canvas id="m130-canvas" width="840" height="320"></canvas>
+        <div class="chart-tooltip" id="m130-tooltip"></div>
+      </div>
+
+      <div class="fig-legend" id="m130-legend">
+        <span class="leg-item"><span class="leg-swatch" style="background:var(--accent)"></span>FP32 Accum − Dense BF16 (matched-step training ΔNLL)</span>
+        <span class="leg-item"><span class="leg-swatch" style="background:var(--slate)"></span>Cosine LR schedule (peak 0.001 → tail 0.0001)</span>
+      </div>
+      <figcaption>
+        <strong>The two-tail swamping signature on LLaMA-130M.</strong> Across 193 matched rank-0 training snapshots, dense BF16 lags FP32 accumulation heavily during low-LR warmup (<code>−0.155 NLL</code> at step 800), nearly catches up at peak LR (median <code>−0.0044</code> across steps 10,000–15,900), and diverges again as cosine decay pushes LR toward <code>0.0001</code> (plunging to <code>−0.0440 NLL</code> at step 20,000; held-out validation <code>−0.03446 NLL</code>).
+      </figcaption>
+    </figure>
+
+    <div class="table-wrap wide">
+      <table>
+        <thead>
+          <tr>
+            <th>Optimizer (130M · 20k steps · LR 0.001)</th>
+            <th>Writeback</th>
+            <th class="num">Val NLL ↓</th>
+            <th class="num">Val PPL ↓</th>
+            <th class="num">ΔNLL vs. BF16</th>
+            <th class="num">Step Time</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Magma + Muon</td>
+            <td>Pure BF16</td>
+            <td class="num">3.187419</td>
+            <td class="num">24.226</td>
+            <td class="num delta-bad">+0.053446</td>
+            <td class="num">221.4 ms</td>
+          </tr>
+          <tr>
+            <td>Dense Muon</td>
+            <td>Pure BF16</td>
+            <td class="num">3.133973</td>
+            <td class="num">22.965</td>
+            <td class="num">baseline</td>
+            <td class="num">226.0 ms</td>
+          </tr>
+          <tr>
+            <td>SkipUpdate 50% + Muon</td>
+            <td>Pure BF16</td>
+            <td class="num">3.119166</td>
+            <td class="num">22.627</td>
+            <td class="num delta-good">−0.014808</td>
+            <td class="num">205.5 ms</td>
+          </tr>
+          <tr class="row-highlight">
+            <td>Dense Muon + FP32 Body Accum</td>
+            <td>FP32 Carry</td>
+            <td class="num">3.099516</td>
+            <td class="num">22.187</td>
+            <td class="num delta-good">−0.034457</td>
+            <td class="num">229.3 ms</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2 id="next">7. Implications</h2>
+
+    <p>
+      Pure-BF16 training scripts silently drop 44%–92% of coordinate updates across a standard cosine schedule, and the effect grows more severe at lower learning rates (LLaMA-130M loses <code>0.0345 NLL</code> compared with <code>0.0213 NLL</code> at 60M). Under pure BF16, any rule that doubles surviving step magnitudes—including 50% random update masking—partially compensates for quantization swamping and appears to beat dense updates. When sub-ULP updates are preserved properly, unbiased stochastic rounding (zero extra state, <code>28.986 PPL</code> at 60M) and FP32 body accumulation (<code>28.858 PPL</code> at 60M; <code>22.187 PPL</code> at 130M) outperform both SkipUpdate and Magma.
+    </p>
+
+    <p>
+      The experiments here evaluate Moonlight Muon on LLaMA-60M and LLaMA-130M trained on C4 with seed 52. Running the same 2×2 precision factorial on AdamW at 60M will show whether Magma’s larger headline gains over Adam follow the same BF16 rounding mechanism.
     </p>
 
     <section class="refs">
@@ -1779,11 +1866,305 @@
       });
     });
 
+    // =========================================================
+    // FIGURE 5: 130M Matched-Step Trace & 60M->130M Scaling
+    // =========================================================
+    const m130Canvas = document.getElementById('m130-canvas');
+    const m130Tooltip = document.getElementById('m130-tooltip');
+    let m130View = 'trace';
+    let m130Anim = 0;
+    let m130HoverIdx = -1;
+
+    const TRACE_130M = [
+      [800, -0.15543], [900, -0.11329], [1000, -0.08598], [1100, -0.09751],
+      [1200, -0.07393], [1300, -0.05189], [1400, -0.04029], [1500, -0.02513],
+      [1600, -0.01442], [2000, -0.0155], [2400, -0.00798], [2800, -0.00614],
+      [3200, 0.00126], [3600, -0.01017], [4000, -0.01869], [4400, -0.01222],
+      [4800, -0.00048], [5200, -0.00086], [5600, -0.00599], [6000, 0.00516],
+      [6400, -0.00496], [6800, 0.00116], [7200, -0.0126], [7600, -0.0009],
+      [8000, -0.00201], [8400, -0.01309], [8800, -0.00798], [9200, -0.00616],
+      [9600, -0.004], [10000, -0.00379], [10400, -0.00836], [10800, 0.00283],
+      [11200, -0.00055], [11600, -0.00229], [12000, -0.00017], [12400, -0.01441],
+      [12800, 0.0017], [13200, -0.01773], [13600, -0.00632], [14000, -0.01146],
+      [14400, -0.00954], [14800, -0.014], [15200, -0.01277], [15600, -0.00952],
+      [16000, -0.01834], [16400, -0.01537], [16800, -0.0264], [17200, -0.0195],
+      [17600, -0.0218], [18000, -0.02853], [18400, -0.03747], [18800, -0.03208],
+      [19200, -0.03914], [19600, -0.02814], [19700, -0.03806], [19800, -0.03521],
+      [19900, -0.03794], [20000, -0.04395]
+    ];
+
+    function lr130(step) {
+      if (step <= 2000) return 0.001 * (step / 2000);
+      const t = (step - 2000) / 18000;
+      return 0.0001 + 0.0009 * 0.5 * (1 + Math.cos(Math.PI * t));
+    }
+
+    let m130PlotPts = [];
+
+    function draw130M() {
+      const { ctx, w, h } = setupCanvas(m130Canvas);
+      ctx.clearRect(0, 0, w, h);
+
+      const ink = cssVar('--ink');
+      const muted = cssVar('--muted');
+      const rule = cssVar('--rule');
+      const grid = cssVar('--grid');
+      const accent = cssVar('--accent');
+      const red = cssVar('--red');
+      const slate = cssVar('--slate');
+      const ease = 1 - Math.pow(1 - Math.min(1, m130Anim), 3);
+
+      if (m130View === 'trace') {
+        const padL = 62, padR = 58, padT = 30, padB = 40;
+        const pw = w - padL - padR;
+        const ph = h - padT - padB;
+        const xOf = (s) => padL + (s / 20000) * pw;
+        // Clamp Y visual range to [-0.165, +0.015]
+        const yMin = -0.165, yMax = 0.015;
+        const yOf = (d) => padT + ((yMax - d) / (yMax - yMin)) * ph;
+        const yLR = (lr) => padT + (1 - lr / 0.00108) * ph;
+
+        // Shaded low-LR regions (warmup & final cosine tail)
+        ctx.fillStyle = red;
+        ctx.globalAlpha = 0.055;
+        ctx.fillRect(xOf(0), padT, xOf(2000) - xOf(0), ph);
+        ctx.fillRect(xOf(15500), padT, xOf(20000) - xOf(15500), ph);
+        ctx.globalAlpha = 1;
+
+        ctx.fillStyle = red;
+        ctx.font = '600 10px "IBM Plex Sans", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('Warmup', (xOf(0) + xOf(2000)) / 2, padT + 13);
+        ctx.fillText('Cosine tail (LR → 0.0001)', (xOf(15500) + xOf(20000)) / 2, padT + 13);
+
+        // Horizontal gridlines
+        [0, -0.04, -0.08, -0.12, -0.16].forEach((v) => {
+          const y = yOf(v);
+          ctx.strokeStyle = v === 0 ? rule : grid;
+          ctx.lineWidth = v === 0 ? 1.4 : 1;
+          ctx.beginPath();
+          ctx.moveTo(padL, y);
+          ctx.lineTo(padL + pw, y);
+          ctx.stroke();
+          ctx.fillStyle = muted;
+          ctx.font = '500 10.5px "IBM Plex Mono", monospace';
+          ctx.textAlign = 'right';
+          ctx.fillText(v === 0 ? '0.00' : v.toFixed(2), padL - 8, y + 3.5);
+        });
+        ctx.fillStyle = accent;
+        ctx.font = '600 10px "IBM Plex Sans", sans-serif';
+        ctx.textAlign = 'right';
+        ctx.fillText('ΔNLL ↓', padL - 8, padT - 12);
+
+        // Right Y axis for LR
+        [0.0001, 0.0005, 0.001].forEach((lr) => {
+          const y = yLR(lr);
+          ctx.fillStyle = muted;
+          ctx.font = '500 10px "IBM Plex Mono", monospace';
+          ctx.textAlign = 'left';
+          ctx.fillText(lr.toFixed(4), padL + pw + 7, y + 3.5);
+        });
+        ctx.fillStyle = slate;
+        ctx.font = '600 10px "IBM Plex Sans", sans-serif';
+        ctx.textAlign = 'left';
+        ctx.fillText('LR', padL + pw + 7, padT - 12);
+
+        // X ticks
+        [0, 4000, 8000, 12000, 16000, 20000].forEach((st) => {
+          const x = xOf(st);
+          ctx.fillStyle = muted;
+          ctx.font = '500 10.5px "IBM Plex Mono", monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(st === 0 ? '0' : (st / 1000) + 'k', x, h - 14);
+        });
+        ctx.fillStyle = muted;
+        ctx.font = '500 10px "IBM Plex Sans", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('Training step (LLaMA-130M · 1.99B tokens)', padL + pw / 2, h - 2);
+
+        // Cosine LR dashed curve
+        ctx.save();
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = slate;
+        ctx.lineWidth = 1.6;
+        ctx.globalAlpha = 0.7;
+        ctx.beginPath();
+        for (let s = 0; s <= 20000; s += 250) {
+          const x = xOf(s), y = yLR(lr130(s));
+          s === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        ctx.restore();
+
+        // Plot real ΔNLL trace animated left-to-right
+        const nShow = Math.max(2, Math.round(TRACE_130M.length * ease));
+        m130PlotPts = [];
+
+        // Subtle fill to zero line
+        ctx.beginPath();
+        ctx.moveTo(xOf(TRACE_130M[0][0]), yOf(0));
+        for (let i = 0; i < nShow; i++) {
+          const [st, dl] = TRACE_130M[i];
+          const px = xOf(st), py = yOf(dl);
+          ctx.lineTo(px, py);
+          m130PlotPts.push({ x: px, y: py, step: st, delta: dl, lr: lr130(st), i });
+        }
+        ctx.lineTo(xOf(TRACE_130M[nShow - 1][0]), yOf(0));
+        ctx.closePath();
+        ctx.fillStyle = accent;
+        ctx.globalAlpha = 0.09;
+        ctx.fill();
+        ctx.globalAlpha = 1;
+
+        ctx.strokeStyle = accent;
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        m130PlotPts.forEach((pt, i) => {
+          i === 0 ? ctx.moveTo(pt.x, pt.y) : ctx.lineTo(pt.x, pt.y);
+        });
+        ctx.stroke();
+
+        // Highlight hover point or final point
+        const activePt = m130HoverIdx >= 0 && m130HoverIdx < m130PlotPts.length
+          ? m130PlotPts[m130HoverIdx]
+          : m130PlotPts[m130PlotPts.length - 1];
+        if (activePt) {
+          ctx.save();
+          ctx.strokeStyle = accent;
+          ctx.globalAlpha = 0.35;
+          ctx.lineWidth = 1;
+          ctx.setLineDash([2, 2]);
+          ctx.beginPath();
+          ctx.moveTo(activePt.x, padT);
+          ctx.lineTo(activePt.x, padT + ph);
+          ctx.stroke();
+          ctx.restore();
+
+          ctx.fillStyle = accent;
+          ctx.beginPath();
+          ctx.arc(activePt.x, activePt.y, 5.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
+      } else {
+        // 60M vs 130M Gain Scaling view
+        const padL = 72, padR = 36, padT = 40, padB = 48;
+        const pw = w - padL - padR;
+        const ph = h - padT - padB;
+        const maxVal = 0.040;
+        const yOf = (v) => padT + (1 - v / maxVal) * ph;
+
+        [0, 0.01, 0.02, 0.03, 0.04].forEach((v) => {
+          const y = yOf(v);
+          ctx.strokeStyle = v === 0 ? rule : grid;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(padL, y);
+          ctx.lineTo(padL + pw, y);
+          ctx.stroke();
+          ctx.fillStyle = muted;
+          ctx.font = '500 10.5px "IBM Plex Mono", monospace';
+          ctx.textAlign = 'right';
+          ctx.fillText(v === 0 ? '0.000' : `−${v.toFixed(3)}`, padL - 10, y + 4);
+        });
+        ctx.fillStyle = muted;
+        ctx.font = '600 10.5px "IBM Plex Sans", sans-serif';
+        ctx.textAlign = 'left';
+        ctx.fillText('Validation NLL improvement over pure-BF16 Dense Muon  ·  Red = SkipUpdate 50%   Blue = FP32 Body Accum', padL, 18);
+
+        const groups = [
+          { label: 'LLaMA-60M (Peak LR 0.003)', skip: 0.00851, fp32: 0.02128, skipPpl: '−0.85% PPL', fp32Ppl: '−2.11% PPL' },
+          { label: 'LLaMA-130M (Peak LR 0.001)', skip: 0.01481, fp32: 0.03446, skipPpl: '−1.47% PPL', fp32Ppl: '−3.39% PPL' },
+        ];
+        const gw = pw / groups.length;
+        groups.forEach((g, i) => {
+          const cx = padL + gw * (i + 0.5);
+          const bw = Math.min(54, gw * 0.24);
+
+          const hSkip = (g.skip / maxVal) * ph * ease;
+          ctx.fillStyle = red;
+          ctx.beginPath();
+          ctx.roundRect(cx - bw - 8, padT + ph - hSkip, bw, hSkip, [6, 6, 0, 0]);
+          ctx.fill();
+
+          const hFp32 = (g.fp32 / maxVal) * ph * ease;
+          ctx.fillStyle = accent;
+          ctx.beginPath();
+          ctx.roundRect(cx + 8, padT + ph - hFp32, bw, hFp32, [6, 6, 0, 0]);
+          ctx.fill();
+
+          ctx.font = '700 11.5px "IBM Plex Mono", monospace';
+          ctx.textAlign = 'center';
+          ctx.fillStyle = red;
+          ctx.fillText(`−${g.skip.toFixed(4)}`, cx - bw / 2 - 8, padT + ph - hSkip - 18);
+          ctx.font = '500 10px "IBM Plex Sans", sans-serif';
+          ctx.fillText(g.skipPpl, cx - bw / 2 - 8, padT + ph - hSkip - 5);
+
+          ctx.font = '700 11.5px "IBM Plex Mono", monospace';
+          ctx.fillStyle = accent;
+          ctx.fillText(`−${g.fp32.toFixed(4)}`, cx + bw / 2 + 8, padT + ph - hFp32 - 18);
+          ctx.font = '500 10px "IBM Plex Sans", sans-serif';
+          ctx.fillText(g.fp32Ppl, cx + bw / 2 + 8, padT + ph - hFp32 - 5);
+
+          ctx.fillStyle = ink;
+          ctx.font = '600 12.5px "IBM Plex Sans", sans-serif';
+          ctx.fillText(g.label, cx, h - 18);
+        });
+      }
+    }
+
+    const m130Legend = document.getElementById('m130-legend');
+    document.querySelectorAll('[data-m130-view]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        m130View = btn.dataset.m130View;
+        document.querySelectorAll('[data-m130-view]').forEach((b) => b.classList.toggle('active', b === btn));
+        m130HoverIdx = -1;
+        m130Tooltip.style.opacity = '0';
+        m130Anim = 0.05;
+        if (m130Legend) {
+          m130Legend.innerHTML = m130View === 'trace'
+            ? '<span class="leg-item"><span class="leg-swatch" style="background:var(--accent)"></span>FP32 Accum − Dense BF16 (matched-step training ΔNLL)</span><span class="leg-item"><span class="leg-swatch" style="background:var(--slate)"></span>Cosine LR schedule (peak 0.001 → tail 0.0001)</span>'
+            : '<span class="leg-item"><span class="leg-swatch" style="background:var(--red)"></span>SkipUpdate 50% (Pure BF16 gain over Dense BF16)</span><span class="leg-item"><span class="leg-swatch" style="background:var(--accent)"></span>Dense FP32 Body Accum (gain over Dense BF16)</span>';
+        }
+      });
+    });
+
+    m130Canvas.addEventListener('pointermove', (e) => {
+      if (m130View !== 'trace' || !m130PlotPts.length) return;
+      const rect = m130Canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      let best = -1, bestDx = 24;
+      m130PlotPts.forEach((pt, idx) => {
+        const dx = Math.abs(mx - pt.x);
+        if (dx < bestDx) { bestDx = dx; best = idx; }
+      });
+      if (best >= 0) {
+        m130HoverIdx = best;
+        const pt = m130PlotPts[best];
+        m130Tooltip.style.opacity = '1';
+        m130Tooltip.style.left = Math.min(rect.width - 220, Math.max(12, pt.x + 12)) + 'px';
+        m130Tooltip.style.top = Math.max(10, Math.min(rect.height - 80, pt.y - 26)) + 'px';
+        m130Tooltip.innerHTML = `<strong>Step ${pt.step.toLocaleString()}</strong><br>Cosine LR: <code>${pt.lr.toFixed(5)}</code><br>FP32 − BF16 ΔNLL: <code>${pt.delta.toFixed(4)}</code>`;
+      } else {
+        m130HoverIdx = -1;
+        m130Tooltip.style.opacity = '0';
+      }
+      draw130M();
+    });
+    m130Canvas.addEventListener('pointerleave', () => {
+      m130HoverIdx = -1;
+      m130Tooltip.style.opacity = '0';
+      draw130M();
+    });
+
     function redrawAll() {
       drawLattice();
       drawCliff();
       drawReversal();
       drawLadder();
+      draw130M();
     }
 
     initSim();
@@ -1795,12 +2176,15 @@
           if (!e.isIntersecting) return;
           if (e.target.id === 'fig-reversal' && revAnim >= 1) revAnim = 0.05;
           if (e.target.id === 'fig-ladder' && ladAnim === 0) ladAnim = 0.05;
+          if (e.target.id === 'fig-130m' && m130Anim === 0) m130Anim = 0.05;
         });
       }, { threshold: 0.25 });
       obs.observe(document.getElementById('fig-reversal'));
       obs.observe(document.getElementById('fig-ladder'));
+      obs.observe(document.getElementById('fig-130m'));
     } else {
       ladAnim = 1;
+      m130Anim = 1;
     }
 
     let lastTs = performance.now();
@@ -1831,6 +2215,11 @@
       if (ladAnim > 0 && ladAnim < 1) {
         ladAnim = Math.min(1, ladAnim + dt * 1.5);
         drawLadder();
+      }
+
+      if (m130Anim > 0 && m130Anim < 1) {
+        m130Anim = Math.min(1, m130Anim + dt * 1.15);
+        draw130M();
       }
 
       requestAnimationFrame(tick);

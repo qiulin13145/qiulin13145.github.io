@@ -302,8 +302,8 @@
               </div>
               <h3>Why Dropping Half the Updates Works in Pure BF16</h3>
               <p class="blog-excerpt">
-                Randomly skipping 50% of parameter updates and doubling the rest improves Muon pretraining on LLaMA-60M when model weights are updated directly in BF16.
-                Restoring FP32 error accumulation reverses both SkipUpdate and Magma.
+                Randomly skipping 50% of parameter updates and doubling the rest improves Muon pretraining on LLaMA-60M and 130M when model weights are updated directly in BF16.
+                Restoring FP32 error accumulation reverses SkipUpdate and Magma at 60M and widens dense Muon’s lead to 22.19 vs. 22.63 PPL at 130M.
               </p>
               <div class="blog-card-footer">
                 <div class="paper-tags" aria-label="Post topics">
