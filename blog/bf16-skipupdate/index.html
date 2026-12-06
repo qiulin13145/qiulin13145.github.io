@@ -4,10 +4,10 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Why Dropping Half the Updates Works in Pure BF16</title>
-  <meta name="description" content="SkipUpdate and Magma improve Muon pretraining on LLaMA-60M and 130M when weights are stored in pure BF16. Restoring FP32 accumulation reverses the ranking at 60M and widens dense Muon's lead to 0.0345 NLL at 130M." />
+  <meta name="description" content="Skipping 50% of updates and doubling the rest improves Muon on LLaMA-60M and 130M in pure BF16 because small updates otherwise round to zero. With FP32 update accumulation, dense Muon beats SkipUpdate and Magma at both scales." />
   <meta property="og:type" content="article" />
   <meta property="og:title" content="Why Dropping Half the Updates Works in Pure BF16" />
-  <meta property="og:description" content="SkipUpdate and Magma improve Muon pretraining on LLaMA-60M and 130M when weights are stored in pure BF16. Restoring FP32 accumulation reverses the ranking at 60M and widens dense Muon's lead at 130M." />
+  <meta property="og:description" content="Skipping 50% of updates and doubling the rest improves Muon on LLaMA-60M and 130M in pure BF16 because small updates otherwise round to zero. With FP32 update accumulation, dense Muon beats SkipUpdate and Magma at both scales." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,500;0,8..60,600;0,8..60,700;1,8..60,400&display=swap" rel="stylesheet" />
@@ -154,9 +154,7 @@
     }
     p {
       margin: 0 auto 18px;
-      text-align: justify;
-      hyphens: auto;
-      -webkit-hyphens: auto;
+      text-align: left;
     }
     ul, ol {
       margin: 0 auto 20px;
@@ -470,11 +468,12 @@
         <span>BF16 &amp; SkipUpdate</span>
       </div>
       <nav class="topbar-nav" aria-label="Sections">
-        <a href="#reproduction">60M Setup</a>
-        <a href="#bf16-trap">BF16 Trap</a>
-        <a href="#sign-reversal">Sign Reversal</a>
-        <a href="#noise-ablation">Rounding Test</a>
-        <a href="#scaling-130m">130M Scaling</a>
+        <a href="#mechanism">Mechanism</a>
+        <a href="#measurements">Measurements</a>
+        <a href="#llama-60m">60M Results</a>
+        <a href="#variance-test">Variance Test</a>
+        <a href="#scaling-130m">130M Results</a>
+        <a href="#takeaways">Takeaways</a>
       </nav>
     </div>
   </header>
@@ -483,7 +482,7 @@
     <header class="article-header">
       <h1>Why Dropping Half the Updates Works in Pure BF16</h1>
       <p class="dek">
-        Randomly skipping 50% of parameter updates and doubling the rest improves Muon pretraining on LLaMA-60M and LLaMA-130M when model weights are updated directly in BF16. Restoring FP32 error accumulation reverses both SkipUpdate and Magma at 60M and widens dense Muon’s lead to 0.78 PPL at 130M.
+        Skipping 50% of parameter updates and scaling the rest by 2× improves Muon pretraining on LLaMA-60M and LLaMA-130M when weights are updated directly in BF16. Once updates are accumulated in FP32, dense Muon outperforms both SkipUpdate and Magma at both scales.
       </p>
       <div class="byline">
         <span><strong>Qiulin Shang</strong> · Peking University</span>
@@ -492,52 +491,43 @@
     </header>
 
     <p>
-      Joo et al. (2026) reported a striking empirical result: randomly dropping 50% of block updates and multiplying the surviving updates by 2× (<code>SkipUpdate</code>) improves LLM pretraining perplexity over dense updates. They extended the idea into <code>Magma</code> by modulating surviving blocks with gradient–momentum cosine similarity, and explained the gain as curvature-dependent geometric regularization.
+      Joo et al. (2026) reported that randomly skipping 50% of block updates and multiplying the kept updates by 2× (<code>SkipUpdate</code>) lowers LLM pretraining perplexity relative to dense updates. Scaling the kept updates further by gradient–momentum cosine similarity yields <code>Magma</code>, which the paper explains as geometric regularization.
     </p>
 
     <p>
-      We tried to understand why throwing away half of the update signal helps, and hit an immediate split across codebases. On our internal tiny-scale benchmark, which keeps FP32 master weights, both 50% SkipUpdate and Magma degraded final loss relative to dense Muon. On the GaLore/PEFT LLaMA-60M codebase, which stores and updates weights directly in pure BF16, both methods beat dense Muon on the first run.
+      When we evaluated both methods with Moonlight Muon, the outcome depended directly on weight precision. With FP32 master weights, SkipUpdate and Magma degraded validation loss. In the pure-BF16 GaLore/PEFT codebase, where model weights are stored and updated in BF16 without FP32 copies, both beat dense Muon.
     </p>
 
-    <p>
-      Controlled precision and rounding counterfactuals resolve the discrepancy. In pure BF16, doubling the surviving updates lifts sub-ULP steps above the rounding threshold and rescues updates that dense BF16 rounds to zero. Once FP32 error accumulation preserves those small updates, dense Muon improves by <code>0.02128 NLL</code> and outperforms every masked variant.
-    </p>
+    <h3>Main findings</h3>
+    <ul>
+      <li><strong>Pure BF16 rounds small updates to zero.</strong> On LLaMA-60M, 44.0% of body-weight updates round to zero at peak learning rate (<code>0.003</code>), and 91.9% round to zero at the end of cosine decay (<code>0.0003</code>).</li>
+      <li><strong>2× scaling offsets BF16 rounding.</strong> When an update magnitude lies between <code>h/4</code> and <code>h/2</code> (where <code>h</code> is the spacing between adjacent BF16 values), dense BF16 rounds it to zero on every step. Multiplying kept updates by 2× moves them above <code>h/2</code>, so the weight updates instead of remaining unchanged.</li>
+      <li><strong>FP32 accumulation reverses the ranking at 60M.</strong> Accumulating updates for the 56 Attention and MLP matrices in FP32 lowers dense Muon perplexity from <code>29.48</code> to <strong><code>28.86</code></strong>. In this regime, SkipUpdate (<code>28.95</code>) and Magma (<code>29.07</code>) both perform worse than dense Muon.</li>
+      <li><strong>Removing SkipUpdate’s randomness helps further.</strong> Matching SkipUpdate’s expected BF16 update without its block-level variance improves perplexity from <code>29.23</code> to <code>29.12</code>. Standard per-parameter stochastic rounding requires zero extra memory and reaches <code>28.99</code>.</li>
+      <li><strong>The effect grows on LLaMA-130M.</strong> At peak <code>LR = 0.001</code> (3× lower than 60M), pure-BF16 SkipUpdate gains <code>−0.0148 NLL</code> over dense BF16 (<code>22.97 → 22.63</code> PPL), while dense Muon with FP32 accumulation gains <code>−0.0345 NLL</code> (<code>22.97 → 22.19</code> PPL) at <code>+1.5%</code> step-time cost.</li>
+    </ul>
 
-    <h2 id="reproduction">1. Reproducing the gain on LLaMA-60M</h2>
-
-    <p>
-      All experiments use the standard LLaMA-60M / C4 setup: 58.07M parameters, 11,000 steps, global batch size 512, sequence length 256 (<code>1,094,079,897</code> training prediction tokens), cosine schedule with 1,100-step warmup from peak <code>LR = 0.003</code> to <code>0.0003</code>, seed 52, and paired evaluation on <code>9,997,641</code> held-out C4 prediction tokens.
-    </p>
-
-    <p>
-      Under native pure-BF16 weight updates, AdamW finishes at <code>30.628</code> PPL and dense Moonlight Muon reaches <code>29.479</code> PPL. Adding Magma lowers validation perplexity to <code>29.320</code> (<code>−0.00538 NLL</code>), and pure 50% SkipUpdate lowers it further to <code>29.229</code> (<code>−0.00851 NLL</code>, 95% paired block-bootstrap CI <code>[−0.00918, −0.00787]</code>). The advantage holds across all 8 validation shards and on consumed training batches (<code>−0.0154 NLL</code>).
-    </p>
+    <h2 id="mechanism">1. Why pure BF16 drops small updates</h2>
 
     <p>
-      We first checked which parameters carry the gain. Applying 50% SkipUpdate only to the output head produces <code>29.480</code> PPL (<code>+0.00004 NLL</code> vs. dense Muon, 95% CI crossing zero). The entire <code>−0.00851 NLL</code> improvement originates from the 56 Attention and MLP body matrices (<code>25,296,896</code> coordinates).
-    </p>
-
-    <h2 id="bf16-trap">2. Sub-ULP swamping in pure BF16</h2>
-
-    <p>
-      BF16 allocates 7 mantissa bits, so adjacent representable weights within an exponent bin are separated by spacing <span class="math-inline">h = ulp(w)</span> (for example, <span class="math-inline">h = 2⁻⁷ = 0.0078125</span> near <code>1.0</code>). Under round-to-nearest-even <span class="math-inline">Q(·)</span>, any update <span class="math-inline">d</span> with <span class="math-inline">|d| &lt; h/2</span> snaps back to <span class="math-inline">w</span> and leaves the stored weight unchanged.
+      BF16 uses 7 mantissa bits. Near <code>w = 1.0</code>, the spacing between two adjacent representable values is <span class="math-inline">h = 2⁻⁷ = 0.0078125</span>. Under round-to-nearest-even <span class="math-inline">Q(·)</span>, any update <span class="math-inline">d</span> smaller than half that spacing (<span class="math-inline">|d| &lt; h/2 = 0.00391</span>) rounds back to <span class="math-inline">w</span>, leaving the parameter unchanged.
     </p>
 
     <div class="math-block">
-      Dense BF16:       Δ_dense = Q(w + d) − w        = 0      when |d| &lt; h/2
-      SkipUpdate (0/2): E[Δ_skip] = ½ [Q(w + 2d) − w] = ±h/2   when h/4 &lt; |d| &lt; h/2
+      Dense BF16:       Δ_dense   = Q(w + d) − w        = 0      when |d| &lt; h/2
+      SkipUpdate (0/2): E[Δ_skip] = ½ [Q(w + 2d) − w]   = ±h/2   when h/4 &lt; |d| &lt; h/2
     </div>
 
     <p>
-      The <code>0× / 2×</code> coin flip shifts that rounding cliff by a factor of two. When <span class="math-inline">h/4 &lt; |d| &lt; h/2</span>, a dense BF16 step writes zero on every iteration. Under SkipUpdate, the 50% of steps that survive scale the update to <span class="math-inline">2d</span>, crossing <span class="math-inline">h/2</span> and clicking the weight onto the adjacent BF16 grid point. In expectation, 0/2 masking halves the effective grid spacing to <span class="math-inline">h/2</span> while injecting large block-correlated variance.
+      Because SkipUpdate drops half of the steps and scales the remaining half by <code>2×</code>, it halves the minimum update size required to change a BF16 weight. Whenever <span class="math-inline">h/4 &lt; |d| &lt; h/2</span>, dense BF16 produces zero change on every step, whereas SkipUpdate produces a non-zero step on 50% of iterations. In expectation, the average weight change moves closer to <span class="math-inline">d</span>, at the cost of large random variance across parameter blocks.
     </p>
 
     <!-- INTERACTIVE FIGURE 1 -->
     <figure class="interactive wide" id="fig-lattice">
       <div class="fig-header">
         <div>
-          <h4 class="fig-title">Figure 1 · Sub-ULP swamping on a BF16 grid (32-step simulation)</h4>
-          <p class="fig-sub">Four writeback rules tracking the same continuous signal. Drag LR toward 0.1× to cross the h/2 threshold.</p>
+          <h4 class="fig-title">Figure 1 · BF16 rounding of small weight updates (32-step simulation)</h4>
+          <p class="fig-sub">Four update rules applying the same constant step size d. Lower the LR slider to move |d| below h/2.</p>
         </div>
         <div class="fig-controls">
           <div class="slider-wrap">
@@ -557,17 +547,17 @@
           <div class="sim-metric">
             <div class="k"><span class="leg-swatch" style="background:var(--slate)"></span>Dense BF16 (1×)</div>
             <div class="v" id="m-dense">0%</div>
-            <div class="s" id="m-dense-sub">Stuck on initial tick</div>
+            <div class="s" id="m-dense-sub">No change yet</div>
           </div>
           <div class="sim-metric">
             <div class="k"><span class="leg-swatch" style="background:var(--red)"></span>SkipUpdate (0× / 2×)</div>
             <div class="v" id="m-skip">0%</div>
-            <div class="s" id="m-skip-sub">50% drop / 50% ×2</div>
+            <div class="s" id="m-skip-sub">50% skip / 50% ×2</div>
           </div>
           <div class="sim-metric">
             <div class="k"><span class="leg-swatch" style="background:var(--violet)"></span>Stochastic Rounding</div>
             <div class="v" id="m-sr">0%</div>
-            <div class="s" id="m-sr-sub">Unbiased BF16 hops</div>
+            <div class="s" id="m-sr-sub">Unbiased BF16 steps</div>
           </div>
           <div class="sim-metric">
             <div class="k"><span class="leg-swatch" style="background:var(--accent)"></span>FP32 Accumulation</div>
@@ -578,38 +568,38 @@
       </div>
 
       <div class="fig-legend">
-        <span class="leg-item"><span class="leg-swatch" style="background:var(--slate)"></span>Dense BF16 (snaps to 0 when |d| &lt; h/2)</span>
-        <span class="leg-item"><span class="leg-swatch" style="background:var(--red)"></span>SkipUpdate 50% (0× or 2× jump)</span>
+        <span class="leg-item"><span class="leg-swatch" style="background:var(--slate)"></span>Dense BF16 (rounds to 0 when |d| &lt; h/2)</span>
+        <span class="leg-item"><span class="leg-swatch" style="background:var(--red)"></span>SkipUpdate 50% (0× skip or 2× step)</span>
         <span class="leg-item"><span class="leg-swatch" style="background:var(--violet)"></span>Unbiased Stochastic Rounding</span>
         <span class="leg-item"><span class="leg-swatch" style="background:var(--accent)"></span>FP32 Residual Accumulation</span>
       </div>
       <figcaption>
-        <strong>Simulation matching our GPU kernel check.</strong> Starting from <code>w = 1.0</code> on an A100, 32 small steps toward <code>0.990400</code> leave native BF16 unchanged at <code>1.000000</code>, while FP32 accumulation carries the sub-ULP residual and writes <code>0.9921875</code>.
+        <strong>Single-parameter simulation.</strong> When <code>|d| &lt; h/2</code>, dense BF16 leaves the weight unchanged across all 32 steps. SkipUpdate moves because <code>2|d| &gt; h/2</code>, while stochastic rounding and FP32 accumulation track the continuous target without 2× block noise. On an A100 GPU, 32 small updates from <code>1.0</code> toward <code>0.990400</code> leave pure BF16 at <code>1.000000</code>, while FP32 accumulation writes <code>0.9921875</code>.
       </figcaption>
     </figure>
 
-    <h2 id="a100-probe">3. Measuring coordinate swamping on A100</h2>
+    <h2 id="measurements">2. How many updates round to zero in training</h2>
 
     <p>
-      To quantify how much of a real training step gets rounded away, we reconstructed Muon proposals from consumed C4 batches at the converged 60M dense checkpoint and ran native BF16 writebacks on an NVIDIA A100-SXM4-80GB across all 56 body matrices (<code>25,296,896</code> coordinates) at four cosine-schedule learning rates: <code>1.0×</code>, <code>0.5×</code>, <code>0.25×</code>, and <code>0.1×</code> of peak <code>LR = 0.003</code>.
+      To measure how often this occurs during actual pretraining, we took the converged LLaMA-60M dense checkpoint and computed real Muon updates from C4 batches across all 56 Attention and MLP matrices (<code>25.3M</code> parameters) on an A100 GPU at four points along the cosine learning-rate schedule: <code>1.0×</code>, <code>0.5×</code>, <code>0.25×</code>, and <code>0.1×</code> of peak <code>LR = 0.003</code>.
     </p>
 
     <p>
-      At peak learning rate, native BF16 already rounds <code>44.0%</code> of body coordinates to zero. By the cosine tail (<code>LR = 0.0003</code>), <code>91.9%</code> of coordinates are rounded to zero, removing <code>84.3%</code> of proposal energy and retaining only <code>21.2%</code> of intended first-order descent. SkipUpdate’s conditional mean retains <code>39.4%</code>. The measurements also match the exact 2× scaling shift: SkipUpdate at <code>0.25×</code> peak LR retains <code>76.7%</code> of descent, identical to Dense BF16 at <code>0.5×</code> peak LR; SkipUpdate at <code>0.5×</code> retains <code>95.8%</code>, identical to Dense BF16 at <code>1.0×</code>.
+      Even at peak learning rate, pure BF16 rounds <strong>44.0%</strong> of parameter updates to zero. At the end of cosine decay (<code>LR = 0.0003</code>), <strong>91.9%</strong> of updates round to zero, and only <strong>21.2%</strong> of the intended gradient-aligned descent survives BF16 rounding. SkipUpdate raises retained descent at the tail to <strong>39.4%</strong>. Across learning rates, SkipUpdate matches dense BF16 at twice the learning rate: SkipUpdate at <code>0.25×</code> LR retains <code>76.7%</code> (same as dense BF16 at <code>0.5×</code> LR), and SkipUpdate at <code>0.5×</code> LR retains <code>95.8%</code> (same as dense BF16 at <code>1.0×</code> LR).
     </p>
 
     <!-- INTERACTIVE FIGURE 2 -->
     <figure class="interactive wide" id="fig-cliff">
       <div class="fig-header">
         <div>
-          <h4 class="fig-title">Figure 2 · Coordinate swamping across the cosine schedule (A100, 25.3M coordinates)</h4>
-          <p class="fig-sub">Select a measured LR point or animate the cosine decay from peak (0.003) to tail (0.0003).</p>
+          <h4 class="fig-title">Figure 2 · Updates rounded to zero across cosine decay (LLaMA-60M, 25.3M weights)</h4>
+          <p class="fig-sub">Select a measured learning rate or animate the cosine decay from peak (0.003) to end (0.0003).</p>
         </div>
         <div class="fig-controls">
           <button class="ctrl-btn" data-lr-preset="1.0">1.0× Peak</button>
           <button class="ctrl-btn" data-lr-preset="0.5">0.5× Mid</button>
           <button class="ctrl-btn" data-lr-preset="0.25">0.25× Decay</button>
-          <button class="ctrl-btn active" data-lr-preset="0.1">0.1× Tail</button>
+          <button class="ctrl-btn active" data-lr-preset="0.1">0.1× End</button>
           <button class="ctrl-btn" id="cliff-play" type="button">Animate Cosine</button>
         </div>
       </div>
@@ -618,19 +608,19 @@
         <div class="dual-grid">
           <div class="subpanel">
             <div class="subpanel-head">
-              <span>Coordinate Grid (25.3M body)</span>
+              <span>Parameter Update Status (25.3M weights)</span>
               <span class="num" id="cliff-lr-readout">LR = 0.00030 (0.10×)</span>
             </div>
             <canvas id="swamp-grid-canvas" width="380" height="245"></canvas>
             <div style="display:flex;justify-content:space-between;margin-top:8px;font-size:12px;color:var(--muted);">
-              <span>Dense frozen: <strong id="dense-frozen-pct" style="color:var(--slate)">91.9%</strong></span>
-              <span>Skip 0/2 frozen: <strong id="skip-frozen-pct" style="color:var(--red)">84.6%</strong></span>
+              <span>Dense rounded to 0: <strong id="dense-frozen-pct" style="color:var(--slate)">91.9%</strong></span>
+              <span>Skip 0/2 rounded to 0: <strong id="skip-frozen-pct" style="color:var(--red)">84.6%</strong></span>
             </div>
           </div>
 
           <div class="subpanel">
             <div class="subpanel-head">
-              <span>First-Order Descent Retained</span>
+              <span>Retained First-Order Descent</span>
               <span class="num" id="cliff-ratio-readout">Dense 21.2% · Skip 39.4%</span>
             </div>
             <canvas id="descent-curve-canvas" width="430" height="260"></canvas>
@@ -639,14 +629,22 @@
       </div>
 
       <figcaption>
-        <strong>A100 writeback measurements across all 56 Attention and MLP matrices.</strong> Left: representative coordinate map showing the fraction of parameters rounded to zero at each learning rate. Right: first-order descent retained by Dense BF16 and SkipUpdate 0/2 along the cosine schedule.
+        <strong>A100 measurements across all 56 Attention and MLP matrices of LLaMA-60M.</strong> Left: proportion of parameters whose BF16 update is non-zero under dense updates, non-zero only after 2× scaling, or rounded to zero under both. Right: fraction of intended first-order descent preserved after BF16 rounding.
       </figcaption>
     </figure>
 
-    <h2 id="sign-reversal">4. Restoring FP32 accumulation reverses the ranking</h2>
+    <h2 id="llama-60m">3. LLaMA-60M: FP32 accumulation reverses the ranking</h2>
 
     <p>
-      We ran a 2×2 factorial experiment across writeback precision and update masking for the full 11,000 steps. In the FP32-accumulation runs, model forward passes, backward passes, and stored weights stay in BF16, while the optimizer accumulates continuous updates for the 56 body matrices in FP32 before casting to BF16. Resetting the FP32 residual each step reproduces native BF16 updates bit-for-bit across 16 steps of real gradients, isolating cross-step sub-ULP retention.
+      We trained LLaMA-60M (58.07M parameters) on C4 for 11,000 steps (<code>1.09B</code> tokens, batch size 512, sequence length 256, cosine LR from <code>0.003</code> to <code>0.0003</code> with 1,100 warmup steps, seed 52) and evaluated all runs on the same <code>10.0M</code> held-out C4 tokens.
+    </p>
+
+    <p>
+      In pure BF16, AdamW reaches <code>30.628</code> PPL and dense Muon reaches <code>29.479</code> PPL. Adding Magma lowers perplexity to <code>29.320</code> (<code>−0.00538 NLL</code>), and 50% SkipUpdate lowers it to <code>29.229</code> (<code>−0.00851 NLL</code>). Applying SkipUpdate only to the output head gives <code>29.480</code> PPL (<code>+0.00004 NLL</code>), confirming that the entire improvement comes from the 56 Attention and MLP body matrices.
+    </p>
+
+    <p>
+      We then repeated all runs with FP32 update accumulation enabled on those 56 matrices: forward passes, backward passes, and stored weights stay in BF16, while the optimizer maintains an FP32 copy of the body weights so sub-ULP residuals accumulate across steps before casting back to BF16. Under FP32 accumulation, dense Muon drops by <code>−0.02128 NLL</code> to <strong><code>28.858</code> PPL</strong>, and the ranking reverses: SkipUpdate becomes <code>+0.00303 NLL</code> worse (<code>28.946</code> PPL), and Magma becomes <code>+0.00739 NLL</code> worse (<code>29.072</code> PPL; <code>28.994</code> PPL even after recalibrating its step scale by 4×).
     </p>
 
     <!-- INTERACTIVE FIGURE 3 -->
@@ -654,12 +652,12 @@
       <div class="fig-header">
         <div>
           <h4 class="fig-title">Figure 3 · Precision × masking sign reversal (LLaMA-60M, 11,000 steps)</h4>
-          <p class="fig-sub">Hover any point for exact validation NLL, PPL, and interaction deltas.</p>
+          <p class="fig-sub">Hover any point for exact validation NLL, PPL, and comparison to dense Muon.</p>
         </div>
         <div class="fig-controls">
-          <button class="ctrl-btn active" data-rev-mode="crossover">Full Crossover</button>
+          <button class="ctrl-btn active" data-rev-mode="crossover">Full Comparison</button>
           <button class="ctrl-btn" data-rev-mode="bf16">Pure BF16</button>
-          <button class="ctrl-btn" data-rev-mode="fp32">FP32 Carry</button>
+          <button class="ctrl-btn" data-rev-mode="fp32">FP32 Accumulation</button>
         </div>
       </div>
 
@@ -671,10 +669,10 @@
       <div class="fig-legend">
         <span class="leg-item"><span class="leg-swatch" style="background:var(--accent)"></span>Dense Muon (29.479 → 28.858 PPL)</span>
         <span class="leg-item"><span class="leg-swatch" style="background:var(--red)"></span>SkipUpdate 50% (29.229 → 28.946 PPL)</span>
-        <span class="leg-item"><span class="leg-swatch" style="background:var(--amber)"></span>Magma (29.320 → 29.072; 4× calib: 28.994 PPL)</span>
+        <span class="leg-item"><span class="leg-swatch" style="background:var(--amber)"></span>Magma (29.320 → 29.072; 4× scale: 28.994 PPL)</span>
       </div>
       <figcaption>
-        <strong>Sign reversal under FP32 error accumulation.</strong> Pure BF16 gives SkipUpdate a <code>−0.00851 NLL</code> edge and Magma a <code>−0.00538 NLL</code> edge over dense Muon. With FP32 accumulation on body matrices, dense Muon reaches <strong>28.858 PPL</strong>, while SkipUpdate becomes <code>+0.00303 NLL</code> worse (interaction <code>+0.01154</code>, 95% CI <code>[+0.01067, +0.01238]</code>) and Magma becomes <code>+0.00739 NLL</code> worse (interaction <code>+0.01277</code>, 95% CI <code>[+0.01180, +0.01372]</code>).
+        <strong>Sign reversal when sub-ULP updates are preserved.</strong> In pure BF16, SkipUpdate beats dense Muon by <code>−0.00851 NLL</code> and Magma beats it by <code>−0.00538 NLL</code>. With FP32 accumulation, dense Muon reaches <strong>28.858 PPL</strong>, ahead of both SkipUpdate (<code>+0.00303 NLL</code>) and Magma (<code>+0.00739 NLL</code>).
       </figcaption>
     </figure>
 
@@ -682,116 +680,102 @@
       <table>
         <thead>
           <tr>
-            <th>Optimizer (60M · 11,000 steps · LR 0.003)</th>
-            <th>Body Writeback</th>
+            <th>Optimizer (60M · 11k steps · LR 0.003)</th>
+            <th>Precision</th>
             <th class="num">Val NLL ↓</th>
             <th class="num">Val PPL ↓</th>
-            <th class="num">ΔNLL vs. Same-Precision Dense</th>
-            <th class="num">95% Paired CI</th>
+            <th class="num">ΔNLL vs. Dense</th>
           </tr>
         </thead>
         <tbody>
           <tr>
             <td>AdamW</td>
             <td>Pure BF16</td>
-            <td class="num">3.421911</td>
+            <td class="num">3.42191</td>
             <td class="num">30.628</td>
-            <td class="num">—</td>
             <td class="num">—</td>
           </tr>
           <tr>
             <td>Dense Muon</td>
             <td>Pure BF16</td>
-            <td class="num">3.383664</td>
+            <td class="num">3.38366</td>
             <td class="num">29.479</td>
             <td class="num">baseline</td>
-            <td class="num">—</td>
           </tr>
           <tr>
             <td>Magma + Muon</td>
             <td>Pure BF16</td>
-            <td class="num">3.378283</td>
+            <td class="num">3.37828</td>
             <td class="num">29.320</td>
-            <td class="num delta-good">−0.005381</td>
-            <td class="num">[−0.00608, −0.00468]</td>
+            <td class="num delta-good">−0.00538</td>
           </tr>
           <tr>
             <td>SkipUpdate 50% + Muon</td>
             <td>Pure BF16</td>
-            <td class="num">3.375152</td>
+            <td class="num">3.37515</td>
             <td class="num">29.229</td>
-            <td class="num delta-good">−0.008512</td>
-            <td class="num">[−0.00918, −0.00787]</td>
+            <td class="num delta-good">−0.00851</td>
           </tr>
           <tr>
             <td>SkipUpdate (Output Head only)</td>
             <td>Pure BF16</td>
-            <td class="num">3.383702</td>
+            <td class="num">3.38370</td>
             <td class="num">29.480</td>
-            <td class="num">+0.000038</td>
-            <td class="num">[−0.00062, +0.00070]</td>
+            <td class="num">+0.00004</td>
           </tr>
           <tr class="row-highlight">
-            <td>Dense Muon + FP32 Body Accumulation</td>
-            <td>FP32 Carry → BF16</td>
-            <td class="num">3.362385</td>
+            <td>Dense Muon + FP32 Body Accum</td>
+            <td>FP32 → BF16</td>
+            <td class="num">3.36239</td>
             <td class="num">28.858</td>
-            <td class="num">baseline (−0.02128 vs BF16)</td>
-            <td class="num">0/58M bits diff on rerun</td>
+            <td class="num delta-good">−0.02128 vs. BF16</td>
           </tr>
           <tr>
-            <td>SkipUpdate 50% + FP32 Accumulation</td>
-            <td>FP32 Carry → BF16</td>
-            <td class="num">3.365415</td>
+            <td>SkipUpdate 50% + FP32 Accum</td>
+            <td>FP32 → BF16</td>
+            <td class="num">3.36542</td>
             <td class="num">28.946</td>
-            <td class="num delta-bad">+0.003030</td>
-            <td class="num">[+0.00239, +0.00367]</td>
+            <td class="num delta-bad">+0.00303</td>
           </tr>
           <tr>
-            <td>Magma + FP32 Accumulation (paper scale)</td>
-            <td>FP32 Carry → BF16</td>
-            <td class="num">3.369772</td>
+            <td>Magma + FP32 Accum (paper)</td>
+            <td>FP32 → BF16</td>
+            <td class="num">3.36977</td>
             <td class="num">29.072</td>
-            <td class="num delta-bad">+0.007386</td>
-            <td class="num">[+0.00669, +0.00809]</td>
+            <td class="num delta-bad">+0.00739</td>
           </tr>
           <tr>
-            <td>Magma + FP32 Accumulation (4× calibrated)</td>
-            <td>FP32 Carry → BF16</td>
-            <td class="num">3.367106</td>
+            <td>Magma + FP32 Accum (4×)</td>
+            <td>FP32 → BF16</td>
+            <td class="num">3.36711</td>
             <td class="num">28.994</td>
-            <td class="num delta-bad">+0.004721</td>
-            <td class="num">[+0.00402, +0.00544]</td>
+            <td class="num delta-bad">+0.00472</td>
           </tr>
         </tbody>
       </table>
     </div>
 
-    <p>
-      Both the strongest pure-BF16 baseline (SkipUpdate) and the FP32-accumulated dense run were replicated from scratch on swapped A100 GPU lanes with identical seeds. All 83 model tensors (<code>58,073,856</code> state coordinates) matched bit-for-bit (<code>0</code> differing bits). On 37,247 consumed training tokens, training fit exhibits the same precision interaction (<code>+0.01359 NLL</code>, 95% CI <code>[+0.00348, +0.02343]</code>).
-    </p>
-
-    <h2 id="noise-ablation">5. Separating mean writeback from block-level noise</h2>
+    <h2 id="variance-test">4. Removing random block variance improves perplexity further</h2>
 
     <p>
-      To test whether whole-matrix stochastic jumps contribute any positive regularization inside pure BF16, we added two zero-extra-memory writeback rules:
+      SkipUpdate changes two things at once in pure BF16: it increases the expected update size for small steps, and it adds large block-level random noise. To separate those two effects without adding extra memory, we tested two zero-extra-state BF16 update rules on LLaMA-60M:
     </p>
 
     <ul>
-      <li><strong>Mean-matched midpoint rounding</strong> computes the kept branch <span class="math-inline">w₂ = Q(w + 2d)</span>, forms the midpoint <span class="math-inline">(w + w₂)/2</span>, and rounds stochastically between the two nearest BF16 grid values. It reproduces SkipUpdate’s conditional mean BF16 displacement to within <code>3 × 10⁻¹¹</code> while reducing first-order loss variance to <code>&lt; 0.032%</code> and predictive KL perturbation to <code>6%</code> (peak LR) and <code>25%</code> (tail LR).</li>
-      <li><strong>Dense unbiased stochastic rounding</strong> applies per-coordinate stochastic rounding directly to the continuous dense step <span class="math-inline">w + d</span>, making each coordinate move in expectation by <span class="math-inline">d</span> without storing FP32 master weights.</li>
+      <li><strong>Mean-matched midpoint rounding:</strong> compute the 2× BF16 update <span class="math-inline">w₂ = Q(w + 2d)</span>, take the midpoint <span class="math-inline">(w + w₂)/2</span>, and stochastically round it to an adjacent BF16 value. This produces the exact same expected BF16 update as SkipUpdate while reducing predictive KL perturbation by 75%–94% and first-order loss variance by over 99.9%.</li>
+      <li><strong>Dense stochastic rounding:</strong> apply standard per-parameter unbiased stochastic rounding directly to <span class="math-inline">w + d</span>. Every coordinate moves by <span class="math-inline">d</span> in expectation with zero extra weight memory.</li>
     </ul>
 
     <!-- INTERACTIVE FIGURE 4 -->
     <figure class="interactive wide" id="fig-ladder">
       <div class="fig-header">
         <div>
-          <h4 class="fig-title">Figure 4 · Mean writeback vs. block-level noise across six BF16 writeback laws</h4>
-          <p class="fig-sub">Switch views to compare validation PPL gain against measured predictive KL perturbation.</p>
+          <h4 class="fig-title">Figure 4 · Comparison of six BF16 update rules (LLaMA-60M)</h4>
+          <p class="fig-sub">Switch views to compare validation perplexity against measured output-distribution noise.</p>
         </div>
         <div class="fig-controls">
-          <button class="ctrl-btn active" data-lad-view="ppl">Validation PPL Ladder</button>
-          <button class="ctrl-btn" data-lad-view="noise">Predictive KL Noise vs. Gain</button>
+          <button class="ctrl-btn active" data-lad-view="ppl">Validation PPL</button>
+          <button class="ctrl-btn" data-lad-view="noise">Output Noise vs. Gain</button>
         </div>
       </div>
 
@@ -800,29 +784,33 @@
       </div>
 
       <figcaption>
-        <strong>Removing SkipUpdate’s block noise improves perplexity.</strong> Mean-matched midpoint rounding reaches <code>29.119 PPL</code>, capturing <code>144.3%</code> (95% CI <code>[135.2%, 154.5%]</code>) of SkipUpdate’s gain over dense BF16 while cutting predictive KL perturbation by 75%–94%. Unbiased stochastic rounding reaches <code>28.986 PPL</code> with zero extra state, recovering <code>79.3%</code> of FP32 accumulation’s gain.
+        <strong>Block-level randomness hurts validation perplexity.</strong> Removing SkipUpdate’s block variance via mean-matched midpoint rounding improves perplexity from <code>29.229</code> to <code>29.119</code> (<code>144.3%</code> of SkipUpdate’s gain over dense BF16). Standard dense stochastic rounding reaches <code>28.986 PPL</code> with zero extra memory, recovering <code>79.3%</code> of FP32 accumulation’s gain (<code>28.858 PPL</code>).
       </figcaption>
     </figure>
 
     <p>
-      Holding SkipUpdate’s mean BF16 write constant while removing its block-level jumps lowers perplexity by an additional <code>−0.00377 NLL</code> (<code>29.229 → 29.119</code>). Whole-block 0/2 masking acts as a high-variance approximation to sub-ULP rounding, and its extra noise degrades validation loss. Standard per-coordinate unbiased stochastic rounding removes that variance while requiring zero extra memory (<code>28.986 PPL</code>), and FP32 body accumulation reaches <code>28.858 PPL</code>.
+      Holding SkipUpdate’s expected BF16 update constant while removing its block-level variance lowers perplexity by an additional <code>−0.00377 NLL</code> (<code>29.229 → 29.119</code>). Standard per-parameter stochastic rounding goes further to <code>28.986</code> PPL with zero extra memory, and FP32 body accumulation reaches <code>28.858</code> PPL.
     </p>
 
-    <h2 id="scaling-130m">6. Scaling to LLaMA-130M</h2>
+    <h2 id="scaling-130m">5. LLaMA-130M: the rounding loss grows at lower learning rates</h2>
 
     <p>
-      Because larger models train at smaller learning rates, the BF16 swamping mechanism makes a sharp prediction: as peak learning rate drops, both SkipUpdate’s apparent gain over dense BF16 and FP32 accumulation’s advantage over SkipUpdate should grow. We tested this prediction on LLaMA-130M / C4 under the standard PEFT protocol: 20,000 steps, <code>1,989,489,739</code> training prediction tokens, peak <code>LR = 0.001</code> (3× lower than 60M), 2,000-step warmup, seed 52, and paired evaluation on the same <code>9,997,641</code> held-out C4 tokens.
+      Larger models train at smaller learning rates, which puts a larger share of updates below the BF16 rounding threshold <code>h/2</code>. We tested this on LLaMA-130M trained on C4 for 20,000 steps (<code>1.99B</code> tokens) with peak <code>LR = 0.001</code> (3× lower than 60M), 2,000 warmup steps, and the same <code>10.0M</code> held-out C4 evaluation set.
     </p>
 
     <p>
-      Both predictions hold quantitatively. In pure BF16, 50% SkipUpdate’s gain over dense Muon expands from <code>−0.00851 NLL</code> at 60M to <code>−0.01481 NLL</code> at 130M (<code>22.965 → 22.627 PPL</code>, 1.74× larger). Magma falls behind dense BF16 at 130M (<code>24.226 PPL</code>, <code>+0.05345 NLL</code>). Restoring FP32 body accumulation drops dense Muon straight to <strong>22.187 PPL</strong> (<code>−0.03446 NLL</code>, a 3.39% perplexity reduction over dense BF16), beating pure-BF16 SkipUpdate by <code>−0.01965 NLL</code> (95% CI <code>[−0.02027, −0.01903]</code>) and Magma by <code>−0.08790 NLL</code> while adding only <code>1.5%</code> step time (<code>226.0 → 229.3 ms/step</code>).
+      In pure BF16, 50% SkipUpdate’s gain over dense Muon increases from <code>−0.00851 NLL</code> at 60M to <code>−0.01481 NLL</code> at 130M (<code>22.965 → 22.627 PPL</code>, 1.74× larger), while Magma degrades to <code>24.226 PPL</code> (<code>+0.05345 NLL</code>). Restoring FP32 accumulation on the body matrices lowers dense Muon to <strong><code>22.187 PPL</code></strong> (<code>−0.03446 NLL</code> / <code>−3.39%</code> PPL vs. dense BF16), beating pure-BF16 SkipUpdate by <code>−0.01965 NLL</code> and Magma by <code>−0.08790 NLL</code> while adding <code>1.5%</code> step time (<code>226.0 → 229.3 ms/step</code>).
+    </p>
+
+    <p>
+      The step-by-step training loss difference between FP32 accumulation and dense BF16 follows the learning-rate schedule directly. Dense BF16 falls behind by <code>−0.155 NLL</code> at step 800 during low-LR warmup, narrows to a median gap of <code>−0.0044 NLL</code> across the high-LR middle phase (steps 10,000–15,900), and diverges again to <code>−0.0440 NLL</code> at step 20,000 as cosine decay lowers the learning rate to <code>0.0001</code>.
     </p>
 
     <!-- INTERACTIVE FIGURE 5: 130M Matched-Step Trace & 60M->130M Scaling -->
     <figure class="interactive wide" id="fig-130m">
       <div class="fig-header">
         <div>
-          <h4 class="fig-title">Figure 5 · LLaMA-130M trace and 60M → 130M scaling (20,000 steps, LR 0.001)</h4>
+          <h4 class="fig-title">Figure 5 · LLaMA-130M training gap vs. learning rate and 60M → 130M scaling</h4>
           <p class="fig-sub">Hover the trace to inspect step-matched ΔNLL alongside the cosine learning-rate schedule.</p>
         </div>
         <div class="fig-controls">
@@ -838,10 +826,10 @@
 
       <div class="fig-legend" id="m130-legend">
         <span class="leg-item"><span class="leg-swatch" style="background:var(--accent)"></span>FP32 Accum − Dense BF16 (matched-step training ΔNLL)</span>
-        <span class="leg-item"><span class="leg-swatch" style="background:var(--slate)"></span>Cosine LR schedule (peak 0.001 → tail 0.0001)</span>
+        <span class="leg-item"><span class="leg-swatch" style="background:var(--slate)"></span>Cosine LR schedule (peak 0.001 → end 0.0001)</span>
       </div>
       <figcaption>
-        <strong>The two-tail swamping signature on LLaMA-130M.</strong> Across 193 matched rank-0 training snapshots, dense BF16 lags FP32 accumulation heavily during low-LR warmup (<code>−0.155 NLL</code> at step 800), nearly catches up at peak LR (median <code>−0.0044</code> across steps 10,000–15,900), and diverges again as cosine decay pushes LR toward <code>0.0001</code> (plunging to <code>−0.0440 NLL</code> at step 20,000; held-out validation <code>−0.03446 NLL</code>).
+        <strong>Rounding loss tracks the learning rate on LLaMA-130M.</strong> Dense BF16 lags FP32 accumulation whenever the learning rate is low—during warmup (<code>−0.155 NLL</code> at step 800) and cosine decay (<code>−0.0440 NLL</code> at step 20,000; <code>−0.03446 NLL</code> on held-out validation)—and nearly matches it when the learning rate is high.
       </figcaption>
     </figure>
 
@@ -849,8 +837,8 @@
       <table>
         <thead>
           <tr>
-            <th>Optimizer (130M · 20k steps · LR 0.001)</th>
-            <th>Writeback</th>
+            <th>Optimizer (LLaMA-130M · 20k steps · LR 0.001)</th>
+            <th>Body Precision</th>
             <th class="num">Val NLL ↓</th>
             <th class="num">Val PPL ↓</th>
             <th class="num">ΔNLL vs. BF16</th>
@@ -861,15 +849,15 @@
           <tr>
             <td>Magma + Muon</td>
             <td>Pure BF16</td>
-            <td class="num">3.187419</td>
+            <td class="num">3.18742</td>
             <td class="num">24.226</td>
-            <td class="num delta-bad">+0.053446</td>
+            <td class="num delta-bad">+0.05345</td>
             <td class="num">221.4 ms</td>
           </tr>
           <tr>
             <td>Dense Muon</td>
             <td>Pure BF16</td>
-            <td class="num">3.133973</td>
+            <td class="num">3.13397</td>
             <td class="num">22.965</td>
             <td class="num">baseline</td>
             <td class="num">226.0 ms</td>
@@ -877,32 +865,30 @@
           <tr>
             <td>SkipUpdate 50% + Muon</td>
             <td>Pure BF16</td>
-            <td class="num">3.119166</td>
+            <td class="num">3.11917</td>
             <td class="num">22.627</td>
-            <td class="num delta-good">−0.014808</td>
+            <td class="num delta-good">−0.01481</td>
             <td class="num">205.5 ms</td>
           </tr>
           <tr class="row-highlight">
             <td>Dense Muon + FP32 Body Accum</td>
-            <td>FP32 Carry</td>
-            <td class="num">3.099516</td>
+            <td>FP32 → BF16</td>
+            <td class="num">3.09952</td>
             <td class="num">22.187</td>
-            <td class="num delta-good">−0.034457</td>
+            <td class="num delta-good">−0.03446</td>
             <td class="num">229.3 ms</td>
           </tr>
         </tbody>
       </table>
     </div>
 
-    <h2 id="next">7. Implications</h2>
+    <h2 id="takeaways">6. Practical takeaways</h2>
 
-    <p>
-      Pure-BF16 training scripts silently drop 44%–92% of coordinate updates across a standard cosine schedule, and the effect grows more severe at lower learning rates (LLaMA-130M loses <code>0.0345 NLL</code> compared with <code>0.0213 NLL</code> at 60M). Under pure BF16, any rule that doubles surviving step magnitudes—including 50% random update masking—partially compensates for quantization swamping and appears to beat dense updates. When sub-ULP updates are preserved properly, unbiased stochastic rounding (zero extra state, <code>28.986 PPL</code> at 60M) and FP32 body accumulation (<code>28.858 PPL</code> at 60M; <code>22.187 PPL</code> at 130M) outperform both SkipUpdate and Magma.
-    </p>
-
-    <p>
-      The experiments here evaluate Moonlight Muon on LLaMA-60M and LLaMA-130M trained on C4 with seed 52. Running the same 2×2 precision factorial on AdamW at 60M will show whether Magma’s larger headline gains over Adam follow the same BF16 rounding mechanism.
-    </p>
+    <ul>
+      <li><strong>Check weight-update precision before comparing optimizers.</strong> Pure-BF16 training rounds 44%–92% of small parameter updates to zero across a cosine schedule, and the loss grows as learning rates decrease with model scale (<code>0.0213 NLL</code> at 60M; <code>0.0345 NLL</code> at 130M). Any update rule that scales up kept steps partially offsets that rounding error and appears to outperform a dense BF16 baseline.</li>
+      <li><strong>Accumulate body-weight updates in FP32 when memory allows.</strong> Keeping FP32 accumulation on the Attention and MLP matrices improves dense Muon from <code>29.479</code> to <code>28.858</code> PPL on LLaMA-60M and from <code>22.965</code> to <code>22.187</code> PPL on LLaMA-130M at <code>+1.5%</code> step-time cost.</li>
+      <li><strong>Use unbiased stochastic rounding when memory is constrained.</strong> Per-parameter stochastic rounding requires zero extra weight memory and reaches <code>28.986</code> PPL on LLaMA-60M, outperforming both pure-BF16 SkipUpdate (<code>29.229</code>) and Magma (<code>29.320</code>).</li>
+    </ul>
 
     <section class="refs">
       <h3 style="margin-top:0;">References</h3>
@@ -1049,11 +1035,11 @@
 
       const dead = s.d < 0.5 * GRID_H;
       document.getElementById('m-dense-sub').textContent = dead
-        ? `|d|=${s.d.toFixed(2)}h < 0.5h (swamped)`
-        : `|d|=${s.d.toFixed(2)}h ≥ 0.5h (active)`;
+        ? `|d|=${s.d.toFixed(2)}h < 0.5h (rounded to 0)`
+        : `|d|=${s.d.toFixed(2)}h ≥ 0.5h (updates)`;
       document.getElementById('m-skip-sub').textContent = s.lastCoin === null
-        ? '50% drop / 50% ×2'
-        : (s.lastCoin ? `Step ${s.step}: HEADS (2× = ${(2*s.d).toFixed(2)}h)` : `Step ${s.step}: TAILS (0× skip)`);
+        ? '50% skip / 50% ×2'
+        : (s.lastCoin ? `Step ${s.step}: KEPT (2× = ${(2*s.d).toFixed(2)}h)` : `Step ${s.step}: SKIPPED (0×)`);
       document.getElementById('m-sr-sub').textContent = `Step ${s.step}/${MAX_STEPS} · zero extra state`;
       const resid = s.fp32 - s.fp32Quant;
       document.getElementById('m-fp32-sub').textContent = `Carry residual: ${(resid >= 0 ? '+' : '') + resid.toFixed(2)}h`;
@@ -1197,7 +1183,7 @@
           ctx.fillStyle = simState.lastCoin ? red : muted;
           ctx.font = '600 10px "IBM Plex Mono", monospace';
           ctx.textAlign = 'center';
-          ctx.fillText(simState.lastCoin ? '2× LEAP' : '0× SKIP', badgeX + 28, cy + 3.5);
+          ctx.fillText(simState.lastCoin ? '2× STEP' : '0× SKIP', badgeX + 28, cy + 3.5);
           ctx.restore();
         }
 
@@ -1332,9 +1318,9 @@
         ctx.font = '500 10.5px "IBM Plex Sans", sans-serif';
         ctx.textAlign = 'left';
         const items = [
-          { c: accent, t: 'Active in Dense' },
-          { c: red, t: 'Rescued by 2× Skip' },
-          { c: '#e2e7f0', t: 'Swamped to 0' },
+          { c: accent, t: 'Dense active' },
+          { c: red, t: '2× Skip only' },
+          { c: '#e2e7f0', t: 'Rounded to 0' },
         ];
         let lx = 0;
         items.forEach((it) => {
@@ -1567,7 +1553,7 @@
       const xRight = padL + pw * 0.80;
 
       [
-        { x: xLeft, label: 'Pure BF16 Writeback', sub: 'Sub-ULP updates swamped', active: revMode !== 'fp32' },
+        { x: xLeft, label: 'Pure BF16 Updates', sub: 'Small updates round to 0', active: revMode !== 'fp32' },
         { x: xRight, label: 'FP32 Residual Accumulation', sub: 'Small updates preserved', active: revMode !== 'bf16' },
       ].forEach((col) => {
         ctx.save();
