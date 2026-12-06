@@ -1,0 +1,1844 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Why Dropping Half the Updates Works in Pure BF16</title>
+  <meta name="description" content="SkipUpdate and Magma improve Muon pretraining on LLaMA-60M when weights are stored in pure BF16. Restoring FP32 accumulation reverses both gains." />
+  <meta property="og:type" content="article" />
+  <meta property="og:title" content="Why Dropping Half the Updates Works in Pure BF16" />
+  <meta property="og:description" content="SkipUpdate and Magma improve Muon pretraining on LLaMA-60M when weights are stored in pure BF16. Restoring FP32 accumulation reverses both gains." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,500;0,8..60,600;0,8..60,700;1,8..60,400&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #ffffff;
+      --bg-elev: #f8f9fc;
+      --ink: #161b26;
+      --text: #2e3440;
+      --muted: #667085;
+      --rule: #e6e9f0;
+      --grid: #eff2f7;
+      --code-bg: #f3f5fa;
+      --accent: #1f57b5;
+      --accent-soft: #eef3ff;
+      --red: #c63728;
+      --amber: #b36b00;
+      --green: #1e7a46;
+      --violet: #6b4ce6;
+      --slate: #6b7280;
+      --serif: "Source Serif 4", "Iowan Old Style", Charter, Georgia, serif;
+      --sans: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+      --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      --col: 760px;
+      --wide: 880px;
+      --shadow: 0 8px 28px rgba(18, 30, 62, 0.055);
+    }
+
+    * { box-sizing: border-box; }
+    html {
+      scroll-behavior: smooth;
+      -webkit-text-size-adjust: 100%;
+      color-scheme: light;
+    }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font: 18px/1.72 var(--serif);
+      font-optical-sizing: auto;
+    }
+
+    .read-progress {
+      position: fixed;
+      top: 0;
+      left: 0;
+      height: 2px;
+      width: 0;
+      background: linear-gradient(90deg, var(--accent), var(--violet));
+      z-index: 100;
+      transition: width 60ms linear;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      border-bottom: 1px solid var(--rule);
+      background: rgba(255, 255, 255, 0.9);
+      backdrop-filter: blur(14px);
+    }
+    .topbar-inner {
+      max-width: var(--wide);
+      margin: 0 auto;
+      padding: 13px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      font: 500 13.5px/1.2 var(--sans);
+    }
+    .crumbs {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--muted);
+    }
+    .crumbs a {
+      color: var(--ink);
+      text-decoration: none;
+      font-weight: 600;
+    }
+    .crumbs a:hover { color: var(--accent); }
+    .topbar-nav {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+    }
+    .topbar-nav a {
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 13px;
+    }
+    .topbar-nav a:hover { color: var(--ink); }
+
+    main {
+      padding: 58px 20px 104px;
+    }
+    main > * {
+      max-width: var(--col);
+      margin-left: auto;
+      margin-right: auto;
+    }
+    main > .wide {
+      max-width: var(--wide);
+    }
+
+    .article-header {
+      margin-bottom: 38px;
+      padding-bottom: 26px;
+      border-bottom: 1px solid var(--rule);
+    }
+    h1 {
+      margin: 0 0 14px;
+      color: var(--ink);
+      font: 700 clamp(2rem, 4.2vw, 2.75rem)/1.14 var(--serif);
+      letter-spacing: -0.02em;
+    }
+    .dek {
+      margin: 0 0 22px;
+      font: 400 1.14rem/1.58 var(--serif);
+      color: var(--muted);
+    }
+    .byline {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 20px;
+      font: 400 14px/1.4 var(--sans);
+      color: var(--muted);
+    }
+    .byline strong { color: var(--ink); font-weight: 600; }
+
+    h2 {
+      margin: 54px auto 16px;
+      color: var(--ink);
+      font: 700 1.48rem/1.28 var(--sans);
+      letter-spacing: -0.015em;
+    }
+    h3 {
+      margin: 34px auto 12px;
+      color: var(--ink);
+      font: 600 1.12rem/1.35 var(--sans);
+    }
+    p {
+      margin: 0 auto 18px;
+      text-align: justify;
+      hyphens: auto;
+      -webkit-hyphens: auto;
+    }
+    ul, ol {
+      margin: 0 auto 20px;
+      padding-left: 24px;
+    }
+    li {
+      margin-bottom: 8px;
+    }
+    strong { color: var(--ink); font-weight: 600; }
+    a {
+      color: var(--accent);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+      text-decoration-thickness: 1px;
+    }
+    code {
+      font: 500 0.85em/1.4 var(--mono);
+      background: var(--code-bg);
+      color: var(--ink);
+      padding: 2px 6px;
+      border-radius: 5px;
+    }
+    .math-inline {
+      font-family: var(--serif);
+      font-style: italic;
+      white-space: nowrap;
+    }
+    .math-block {
+      margin: 22px auto;
+      padding: 15px 20px;
+      border-left: 3px solid var(--accent);
+      border-radius: 0 8px 8px 0;
+      background: var(--bg-elev);
+      font: 500 0.96rem/1.65 var(--mono);
+      color: var(--ink);
+      overflow-x: auto;
+    }
+
+    /* Interactive figure container */
+    figure.interactive {
+      margin: 34px auto 38px;
+      border: 1px solid var(--rule);
+      border-radius: 14px;
+      background: var(--bg-elev);
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }
+    .fig-header {
+      padding: 15px 20px 12px;
+      border-bottom: 1px solid var(--rule);
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-family: var(--sans);
+    }
+    .fig-title {
+      font-size: 14.5px;
+      font-weight: 700;
+      color: var(--ink);
+      margin: 0;
+    }
+    .fig-sub {
+      font-size: 12.5px;
+      color: var(--muted);
+      margin: 3px 0 0;
+    }
+    .fig-controls {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 7px;
+      font-family: var(--sans);
+    }
+    .ctrl-btn {
+      padding: 6px 11px;
+      border: 1px solid var(--rule);
+      border-radius: 7px;
+      background: #ffffff;
+      color: var(--ink);
+      font: 600 12px/1 var(--sans);
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .ctrl-btn:hover { border-color: var(--accent); color: var(--accent); }
+    .ctrl-btn.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    .slider-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 10px;
+      border: 1px solid var(--rule);
+      border-radius: 7px;
+      background: #ffffff;
+      font: 500 12px/1 var(--mono);
+      color: var(--ink);
+    }
+    .slider-wrap input[type="range"] {
+      width: 110px;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    .fig-stage {
+      position: relative;
+      padding: 18px 20px 14px;
+      background: #ffffff;
+    }
+    .fig-stage canvas {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+    .fig-legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 18px;
+      padding: 10px 20px;
+      border-top: 1px solid var(--rule);
+      background: var(--bg-elev);
+      font: 500 12px/1.3 var(--sans);
+      color: var(--muted);
+    }
+    .leg-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .leg-swatch {
+      width: 10px;
+      height: 10px;
+      border-radius: 3px;
+      flex-shrink: 0;
+    }
+    figcaption {
+      padding: 12px 20px 16px;
+      border-top: 1px solid var(--rule);
+      font: 400 13.5px/1.58 var(--sans);
+      color: var(--muted);
+      background: var(--bg-elev);
+    }
+    figcaption strong { color: var(--ink); }
+
+    .dual-grid {
+      display: grid;
+      grid-template-columns: 1fr 1.15fr;
+      gap: 18px;
+      align-items: stretch;
+    }
+    .subpanel {
+      border: 1px solid var(--rule);
+      border-radius: 10px;
+      padding: 14px;
+      background: var(--bg-elev);
+      font-family: var(--sans);
+    }
+    .subpanel-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .subpanel-head span.num {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--accent);
+    }
+
+    .sim-metrics {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px;
+      margin-top: 14px;
+      font-family: var(--sans);
+    }
+    .sim-metric {
+      padding: 10px 12px;
+      border: 1px solid var(--rule);
+      border-radius: 9px;
+      background: var(--bg-elev);
+    }
+    .sim-metric .k {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .sim-metric .v {
+      margin-top: 4px;
+      font: 600 15px/1.2 var(--mono);
+      color: var(--ink);
+    }
+    .sim-metric .s {
+      margin-top: 2px;
+      font: 400 11px/1.2 var(--sans);
+      color: var(--muted);
+    }
+
+    .table-wrap {
+      margin: 26px auto 30px;
+      overflow-x: auto;
+      border: 1px solid var(--rule);
+      border-radius: 10px;
+      background: #ffffff;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font: 400 14px/1.45 var(--sans);
+    }
+    th, td {
+      padding: 11px 14px;
+      text-align: left;
+      border-bottom: 1px solid var(--rule);
+      white-space: nowrap;
+    }
+    th {
+      background: var(--bg-elev);
+      color: var(--muted);
+      font-size: 11.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    tr:last-child td { border-bottom: none; }
+    td.num, th.num {
+      text-align: right;
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+    }
+    tr.row-highlight td {
+      background: var(--accent-soft);
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .delta-good { color: var(--green); font-weight: 600; }
+    .delta-bad { color: var(--red); font-weight: 600; }
+
+    .chart-tooltip {
+      position: absolute;
+      pointer-events: none;
+      opacity: 0;
+      padding: 8px 11px;
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      background: #ffffff;
+      color: var(--ink);
+      font: 500 12px/1.45 var(--sans);
+      box-shadow: var(--shadow);
+      z-index: 20;
+      transition: opacity 0.12s ease;
+      max-width: 245px;
+    }
+
+    .refs {
+      margin-top: 52px;
+      padding-top: 24px;
+      border-top: 1px solid var(--rule);
+      font: 400 14px/1.62 var(--sans);
+      color: var(--muted);
+    }
+    .refs ol { padding-left: 20px; }
+    .refs li { margin-bottom: 10px; }
+
+    .post-footer {
+      max-width: var(--wide);
+      margin: 0 auto;
+      padding: 26px 20px 56px;
+      border-top: 1px solid var(--rule);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      font: 400 13.5px/1.4 var(--sans);
+      color: var(--muted);
+    }
+    .post-footer a { color: var(--ink); text-decoration: none; font-weight: 600; }
+    .post-footer a:hover { color: var(--accent); }
+
+    @media (max-width: 760px) {
+      body { font-size: 16.5px; }
+      main > p, li { text-align: left; hyphens: manual; }
+      .dual-grid { grid-template-columns: 1fr; }
+      .sim-metrics { grid-template-columns: repeat(2, 1fr); }
+      .topbar-nav { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="read-progress" id="read-progress"></div>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="crumbs">
+        <a href="../../">Qiulin Shang</a>
+        <span>/</span>
+        <a href="../">Blog</a>
+        <span>/</span>
+        <span>BF16 &amp; SkipUpdate</span>
+      </div>
+      <nav class="topbar-nav" aria-label="Sections">
+        <a href="#reproduction">60M Setup</a>
+        <a href="#bf16-trap">BF16 Trap</a>
+        <a href="#sign-reversal">Sign Reversal</a>
+        <a href="#noise-ablation">Rounding Test</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <header class="article-header">
+      <h1>Why Dropping Half the Updates Works in Pure BF16</h1>
+      <p class="dek">
+        Randomly skipping 50% of parameter updates and doubling the rest improves Muon pretraining on LLaMA-60M when model weights are updated directly in BF16. Restoring FP32 error accumulation reverses both SkipUpdate and Magma.
+      </p>
+      <div class="byline">
+        <span><strong>Qiulin Shang</strong> · Peking University</span>
+        <span>December 2026</span>
+      </div>
+    </header>
+
+    <p>
+      Joo et al. (2026) reported a striking empirical result: randomly dropping 50% of block updates and multiplying the surviving updates by 2× (<code>SkipUpdate</code>) improves LLM pretraining perplexity over dense updates. They extended the idea into <code>Magma</code> by modulating surviving blocks with gradient–momentum cosine similarity, and explained the gain as curvature-dependent geometric regularization.
+    </p>
+
+    <p>
+      We tried to understand why throwing away half of the update signal helps, and hit an immediate split across codebases. On our internal tiny-scale benchmark, which keeps FP32 master weights, both 50% SkipUpdate and Magma degraded final loss relative to dense Muon. On the GaLore/PEFT LLaMA-60M codebase, which stores and updates weights directly in pure BF16, both methods beat dense Muon on the first run.
+    </p>
+
+    <p>
+      Controlled precision and rounding counterfactuals resolve the discrepancy. In pure BF16, doubling the surviving updates lifts sub-ULP steps above the rounding threshold and rescues updates that dense BF16 rounds to zero. Once FP32 error accumulation preserves those small updates, dense Muon improves by <code>0.02128 NLL</code> and outperforms every masked variant.
+    </p>
+
+    <h2 id="reproduction">1. Reproducing the gain on LLaMA-60M</h2>
+
+    <p>
+      All experiments use the standard LLaMA-60M / C4 setup: 58.07M parameters, 11,000 steps, global batch size 512, sequence length 256 (<code>1,094,079,897</code> training prediction tokens), cosine schedule with 1,100-step warmup from peak <code>LR = 0.003</code> to <code>0.0003</code>, seed 52, and paired evaluation on <code>9,997,641</code> held-out C4 prediction tokens.
+    </p>
+
+    <p>
+      Under native pure-BF16 weight updates, AdamW finishes at <code>30.628</code> PPL and dense Moonlight Muon reaches <code>29.479</code> PPL. Adding Magma lowers validation perplexity to <code>29.320</code> (<code>−0.00538 NLL</code>), and pure 50% SkipUpdate lowers it further to <code>29.229</code> (<code>−0.00851 NLL</code>, 95% paired block-bootstrap CI <code>[−0.00918, −0.00787]</code>). The advantage holds across all 8 validation shards and on consumed training batches (<code>−0.0154 NLL</code>).
+    </p>
+
+    <p>
+      We first checked which parameters carry the gain. Applying 50% SkipUpdate only to the output head produces <code>29.480</code> PPL (<code>+0.00004 NLL</code> vs. dense Muon, 95% CI crossing zero). The entire <code>−0.00851 NLL</code> improvement originates from the 56 Attention and MLP body matrices (<code>25,296,896</code> coordinates).
+    </p>
+
+    <h2 id="bf16-trap">2. Sub-ULP swamping in pure BF16</h2>
+
+    <p>
+      BF16 allocates 7 mantissa bits, so adjacent representable weights within an exponent bin are separated by spacing <span class="math-inline">h = ulp(w)</span> (for example, <span class="math-inline">h = 2⁻⁷ = 0.0078125</span> near <code>1.0</code>). Under round-to-nearest-even <span class="math-inline">Q(·)</span>, any update <span class="math-inline">d</span> with <span class="math-inline">|d| &lt; h/2</span> snaps back to <span class="math-inline">w</span> and leaves the stored weight unchanged.
+    </p>
+
+    <div class="math-block">
+      Dense BF16:       Δ_dense = Q(w + d) − w        = 0      when |d| &lt; h/2
+      SkipUpdate (0/2): E[Δ_skip] = ½ [Q(w + 2d) − w] = ±h/2   when h/4 &lt; |d| &lt; h/2
+    </div>
+
+    <p>
+      The <code>0× / 2×</code> coin flip shifts that rounding cliff by a factor of two. When <span class="math-inline">h/4 &lt; |d| &lt; h/2</span>, a dense BF16 step writes zero on every iteration. Under SkipUpdate, the 50% of steps that survive scale the update to <span class="math-inline">2d</span>, crossing <span class="math-inline">h/2</span> and clicking the weight onto the adjacent BF16 grid point. In expectation, 0/2 masking halves the effective grid spacing to <span class="math-inline">h/2</span> while injecting large block-correlated variance.
+    </p>
+
+    <!-- INTERACTIVE FIGURE 1 -->
+    <figure class="interactive wide" id="fig-lattice">
+      <div class="fig-header">
+        <div>
+          <h4 class="fig-title">Figure 1 · Sub-ULP swamping on a BF16 grid (32-step simulation)</h4>
+          <p class="fig-sub">Four writeback rules tracking the same continuous signal. Drag LR toward 0.1× to cross the h/2 threshold.</p>
+        </div>
+        <div class="fig-controls">
+          <div class="slider-wrap">
+            <span>LR</span>
+            <input id="sim-lr" type="range" min="10" max="100" value="18" step="1" />
+            <span id="sim-lr-val">0.18×</span>
+          </div>
+          <button class="ctrl-btn active" id="sim-play" type="button">Pause</button>
+          <button class="ctrl-btn" id="sim-step" type="button">Step</button>
+          <button class="ctrl-btn" id="sim-reset" type="button">Reset</button>
+        </div>
+      </div>
+
+      <div class="fig-stage">
+        <canvas id="lattice-canvas" width="840" height="310"></canvas>
+        <div class="sim-metrics">
+          <div class="sim-metric">
+            <div class="k"><span class="leg-swatch" style="background:var(--slate)"></span>Dense BF16 (1×)</div>
+            <div class="v" id="m-dense">0%</div>
+            <div class="s" id="m-dense-sub">Stuck on initial tick</div>
+          </div>
+          <div class="sim-metric">
+            <div class="k"><span class="leg-swatch" style="background:var(--red)"></span>SkipUpdate (0× / 2×)</div>
+            <div class="v" id="m-skip">0%</div>
+            <div class="s" id="m-skip-sub">50% drop / 50% ×2</div>
+          </div>
+          <div class="sim-metric">
+            <div class="k"><span class="leg-swatch" style="background:var(--violet)"></span>Stochastic Rounding</div>
+            <div class="v" id="m-sr">0%</div>
+            <div class="s" id="m-sr-sub">Unbiased BF16 hops</div>
+          </div>
+          <div class="sim-metric">
+            <div class="k"><span class="leg-swatch" style="background:var(--accent)"></span>FP32 Accumulation</div>
+            <div class="v" id="m-fp32">0%</div>
+            <div class="s" id="m-fp32-sub">Residual carry</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="fig-legend">
+        <span class="leg-item"><span class="leg-swatch" style="background:var(--slate)"></span>Dense BF16 (snaps to 0 when |d| &lt; h/2)</span>
+        <span class="leg-item"><span class="leg-swatch" style="background:var(--red)"></span>SkipUpdate 50% (0× or 2× jump)</span>
+        <span class="leg-item"><span class="leg-swatch" style="background:var(--violet)"></span>Unbiased Stochastic Rounding</span>
+        <span class="leg-item"><span class="leg-swatch" style="background:var(--accent)"></span>FP32 Residual Accumulation</span>
+      </div>
+      <figcaption>
+        <strong>Simulation matching our GPU kernel check.</strong> Starting from <code>w = 1.0</code> on an A100, 32 small steps toward <code>0.990400</code> leave native BF16 unchanged at <code>1.000000</code>, while FP32 accumulation carries the sub-ULP residual and writes <code>0.9921875</code>.
+      </figcaption>
+    </figure>
+
+    <h2 id="a100-probe">3. Measuring coordinate swamping on A100</h2>
+
+    <p>
+      To quantify how much of a real training step gets rounded away, we reconstructed Muon proposals from consumed C4 batches at the converged 60M dense checkpoint and ran native BF16 writebacks on an NVIDIA A100-SXM4-80GB across all 56 body matrices (<code>25,296,896</code> coordinates) at four cosine-schedule learning rates: <code>1.0×</code>, <code>0.5×</code>, <code>0.25×</code>, and <code>0.1×</code> of peak <code>LR = 0.003</code>.
+    </p>
+
+    <p>
+      At peak learning rate, native BF16 already rounds <code>44.0%</code> of body coordinates to zero. By the cosine tail (<code>LR = 0.0003</code>), <code>91.9%</code> of coordinates are rounded to zero, removing <code>84.3%</code> of proposal energy and retaining only <code>21.2%</code> of intended first-order descent. SkipUpdate’s conditional mean retains <code>39.4%</code>. The measurements also match the exact 2× scaling shift: SkipUpdate at <code>0.25×</code> peak LR retains <code>76.7%</code> of descent, identical to Dense BF16 at <code>0.5×</code> peak LR; SkipUpdate at <code>0.5×</code> retains <code>95.8%</code>, identical to Dense BF16 at <code>1.0×</code>.
+    </p>
+
+    <!-- INTERACTIVE FIGURE 2 -->
+    <figure class="interactive wide" id="fig-cliff">
+      <div class="fig-header">
+        <div>
+          <h4 class="fig-title">Figure 2 · Coordinate swamping across the cosine schedule (A100, 25.3M coordinates)</h4>
+          <p class="fig-sub">Select a measured LR point or animate the cosine decay from peak (0.003) to tail (0.0003).</p>
+        </div>
+        <div class="fig-controls">
+          <button class="ctrl-btn" data-lr-preset="1.0">1.0× Peak</button>
+          <button class="ctrl-btn" data-lr-preset="0.5">0.5× Mid</button>
+          <button class="ctrl-btn" data-lr-preset="0.25">0.25× Decay</button>
+          <button class="ctrl-btn active" data-lr-preset="0.1">0.1× Tail</button>
+          <button class="ctrl-btn" id="cliff-play" type="button">Animate Cosine</button>
+        </div>
+      </div>
+
+      <div class="fig-stage">
+        <div class="dual-grid">
+          <div class="subpanel">
+            <div class="subpanel-head">
+              <span>Coordinate Grid (25.3M body)</span>
+              <span class="num" id="cliff-lr-readout">LR = 0.00030 (0.10×)</span>
+            </div>
+            <canvas id="swamp-grid-canvas" width="380" height="245"></canvas>
+            <div style="display:flex;justify-content:space-between;margin-top:8px;font-size:12px;color:var(--muted);">
+              <span>Dense frozen: <strong id="dense-frozen-pct" style="color:var(--slate)">91.9%</strong></span>
+              <span>Skip 0/2 frozen: <strong id="skip-frozen-pct" style="color:var(--red)">84.6%</strong></span>
+            </div>
+          </div>
+
+          <div class="subpanel">
+            <div class="subpanel-head">
+              <span>First-Order Descent Retained</span>
+              <span class="num" id="cliff-ratio-readout">Dense 21.2% · Skip 39.4%</span>
+            </div>
+            <canvas id="descent-curve-canvas" width="430" height="260"></canvas>
+          </div>
+        </div>
+      </div>
+
+      <figcaption>
+        <strong>A100 writeback measurements across all 56 Attention and MLP matrices.</strong> Left: representative coordinate map showing the fraction of parameters rounded to zero at each learning rate. Right: first-order descent retained by Dense BF16 and SkipUpdate 0/2 along the cosine schedule.
+      </figcaption>
+    </figure>
+
+    <h2 id="sign-reversal">4. Restoring FP32 accumulation reverses the ranking</h2>
+
+    <p>
+      We ran a 2×2 factorial experiment across writeback precision and update masking for the full 11,000 steps. In the FP32-accumulation runs, model forward passes, backward passes, and stored weights stay in BF16, while the optimizer accumulates continuous updates for the 56 body matrices in FP32 before casting to BF16. Resetting the FP32 residual each step reproduces native BF16 updates bit-for-bit across 16 steps of real gradients, isolating cross-step sub-ULP retention.
+    </p>
+
+    <!-- INTERACTIVE FIGURE 3 -->
+    <figure class="interactive wide" id="fig-reversal">
+      <div class="fig-header">
+        <div>
+          <h4 class="fig-title">Figure 3 · Precision × masking sign reversal (LLaMA-60M, 11,000 steps)</h4>
+          <p class="fig-sub">Hover any point for exact validation NLL, PPL, and interaction deltas.</p>
+        </div>
+        <div class="fig-controls">
+          <button class="ctrl-btn active" data-rev-mode="crossover">Full Crossover</button>
+          <button class="ctrl-btn" data-rev-mode="bf16">Pure BF16</button>
+          <button class="ctrl-btn" data-rev-mode="fp32">FP32 Carry</button>
+        </div>
+      </div>
+
+      <div class="fig-stage">
+        <canvas id="reversal-canvas" width="840" height="336"></canvas>
+        <div class="chart-tooltip" id="rev-tooltip"></div>
+      </div>
+
+      <div class="fig-legend">
+        <span class="leg-item"><span class="leg-swatch" style="background:var(--accent)"></span>Dense Muon (29.479 → 28.858 PPL)</span>
+        <span class="leg-item"><span class="leg-swatch" style="background:var(--red)"></span>SkipUpdate 50% (29.229 → 28.946 PPL)</span>
+        <span class="leg-item"><span class="leg-swatch" style="background:var(--amber)"></span>Magma (29.320 → 29.072; 4× calib: 28.994 PPL)</span>
+      </div>
+      <figcaption>
+        <strong>Sign reversal under FP32 error accumulation.</strong> Pure BF16 gives SkipUpdate a <code>−0.00851 NLL</code> edge and Magma a <code>−0.00538 NLL</code> edge over dense Muon. With FP32 accumulation on body matrices, dense Muon reaches <strong>28.858 PPL</strong>, while SkipUpdate becomes <code>+0.00303 NLL</code> worse (interaction <code>+0.01154</code>, 95% CI <code>[+0.01067, +0.01238]</code>) and Magma becomes <code>+0.00739 NLL</code> worse (interaction <code>+0.01277</code>, 95% CI <code>[+0.01180, +0.01372]</code>).
+      </figcaption>
+    </figure>
+
+    <div class="table-wrap wide">
+      <table>
+        <thead>
+          <tr>
+            <th>Optimizer (60M · 11,000 steps · LR 0.003)</th>
+            <th>Body Writeback</th>
+            <th class="num">Val NLL ↓</th>
+            <th class="num">Val PPL ↓</th>
+            <th class="num">ΔNLL vs. Same-Precision Dense</th>
+            <th class="num">95% Paired CI</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>AdamW</td>
+            <td>Pure BF16</td>
+            <td class="num">3.421911</td>
+            <td class="num">30.628</td>
+            <td class="num">—</td>
+            <td class="num">—</td>
+          </tr>
+          <tr>
+            <td>Dense Muon</td>
+            <td>Pure BF16</td>
+            <td class="num">3.383664</td>
+            <td class="num">29.479</td>
+            <td class="num">baseline</td>
+            <td class="num">—</td>
+          </tr>
+          <tr>
+            <td>Magma + Muon</td>
+            <td>Pure BF16</td>
+            <td class="num">3.378283</td>
+            <td class="num">29.320</td>
+            <td class="num delta-good">−0.005381</td>
+            <td class="num">[−0.00608, −0.00468]</td>
+          </tr>
+          <tr>
+            <td>SkipUpdate 50% + Muon</td>
+            <td>Pure BF16</td>
+            <td class="num">3.375152</td>
+            <td class="num">29.229</td>
+            <td class="num delta-good">−0.008512</td>
+            <td class="num">[−0.00918, −0.00787]</td>
+          </tr>
+          <tr>
+            <td>SkipUpdate (Output Head only)</td>
+            <td>Pure BF16</td>
+            <td class="num">3.383702</td>
+            <td class="num">29.480</td>
+            <td class="num">+0.000038</td>
+            <td class="num">[−0.00062, +0.00070]</td>
+          </tr>
+          <tr class="row-highlight">
+            <td>Dense Muon + FP32 Body Accumulation</td>
+            <td>FP32 Carry → BF16</td>
+            <td class="num">3.362385</td>
+            <td class="num">28.858</td>
+            <td class="num">baseline (−0.02128 vs BF16)</td>
+            <td class="num">0/58M bits diff on rerun</td>
+          </tr>
+          <tr>
+            <td>SkipUpdate 50% + FP32 Accumulation</td>
+            <td>FP32 Carry → BF16</td>
+            <td class="num">3.365415</td>
+            <td class="num">28.946</td>
+            <td class="num delta-bad">+0.003030</td>
+            <td class="num">[+0.00239, +0.00367]</td>
+          </tr>
+          <tr>
+            <td>Magma + FP32 Accumulation (paper scale)</td>
+            <td>FP32 Carry → BF16</td>
+            <td class="num">3.369772</td>
+            <td class="num">29.072</td>
+            <td class="num delta-bad">+0.007386</td>
+            <td class="num">[+0.00669, +0.00809]</td>
+          </tr>
+          <tr>
+            <td>Magma + FP32 Accumulation (4× calibrated)</td>
+            <td>FP32 Carry → BF16</td>
+            <td class="num">3.367106</td>
+            <td class="num">28.994</td>
+            <td class="num delta-bad">+0.004721</td>
+            <td class="num">[+0.00402, +0.00544]</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>
+      Both the strongest pure-BF16 baseline (SkipUpdate) and the FP32-accumulated dense run were replicated from scratch on swapped A100 GPU lanes with identical seeds. All 83 model tensors (<code>58,073,856</code> state coordinates) matched bit-for-bit (<code>0</code> differing bits). On 37,247 consumed training tokens, training fit exhibits the same precision interaction (<code>+0.01359 NLL</code>, 95% CI <code>[+0.00348, +0.02343]</code>).
+    </p>
+
+    <h2 id="noise-ablation">5. Separating mean writeback from block-level noise</h2>
+
+    <p>
+      To test whether whole-matrix stochastic jumps contribute any positive regularization inside pure BF16, we added two zero-extra-memory writeback rules:
+    </p>
+
+    <ul>
+      <li><strong>Mean-matched midpoint rounding</strong> computes the kept branch <span class="math-inline">w₂ = Q(w + 2d)</span>, forms the midpoint <span class="math-inline">(w + w₂)/2</span>, and rounds stochastically between the two nearest BF16 grid values. It reproduces SkipUpdate’s conditional mean BF16 displacement to within <code>3 × 10⁻¹¹</code> while reducing first-order loss variance to <code>&lt; 0.032%</code> and predictive KL perturbation to <code>6%</code> (peak LR) and <code>25%</code> (tail LR).</li>
+      <li><strong>Dense unbiased stochastic rounding</strong> applies per-coordinate stochastic rounding directly to the continuous dense step <span class="math-inline">w + d</span>, making each coordinate move in expectation by <span class="math-inline">d</span> without storing FP32 master weights.</li>
+    </ul>
+
+    <!-- INTERACTIVE FIGURE 4 -->
+    <figure class="interactive wide" id="fig-ladder">
+      <div class="fig-header">
+        <div>
+          <h4 class="fig-title">Figure 4 · Mean writeback vs. block-level noise across six BF16 writeback laws</h4>
+          <p class="fig-sub">Switch views to compare validation PPL gain against measured predictive KL perturbation.</p>
+        </div>
+        <div class="fig-controls">
+          <button class="ctrl-btn active" data-lad-view="ppl">Validation PPL Ladder</button>
+          <button class="ctrl-btn" data-lad-view="noise">Predictive KL Noise vs. Gain</button>
+        </div>
+      </div>
+
+      <div class="fig-stage">
+        <canvas id="ladder-canvas" width="840" height="310"></canvas>
+      </div>
+
+      <figcaption>
+        <strong>Removing SkipUpdate’s block noise improves perplexity.</strong> Mean-matched midpoint rounding reaches <code>29.119 PPL</code>, capturing <code>144.3%</code> (95% CI <code>[135.2%, 154.5%]</code>) of SkipUpdate’s gain over dense BF16 while cutting predictive KL perturbation by 75%–94%. Unbiased stochastic rounding reaches <code>28.986 PPL</code> with zero extra state, recovering <code>79.3%</code> of FP32 accumulation’s gain.
+      </figcaption>
+    </figure>
+
+    <p>
+      Holding SkipUpdate’s mean BF16 write constant while removing its block-level jumps lowers perplexity by an additional <code>−0.00377 NLL</code> (<code>29.229 → 29.119</code>). Whole-block 0/2 masking acts as a high-variance approximation to sub-ULP rounding, and its extra noise degrades validation loss. Standard per-coordinate unbiased stochastic rounding removes that variance while requiring zero extra memory (<code>28.986 PPL</code>), and FP32 body accumulation reaches <code>28.858 PPL</code>.
+    </p>
+
+    <h2 id="next">6. Implications and ongoing validation</h2>
+
+    <p>
+      Pure-BF16 training scripts silently drop 44%–92% of coordinate updates across a standard cosine schedule. Under that regime, any intervention that doubles surviving step magnitudes—including 50% random update masking—partially compensates for BF16 swamping and appears to beat dense updates. When sub-ULP updates are preserved properly, unbiased stochastic rounding (zero extra state, <code>28.986 PPL</code>) and FP32 body accumulation (<code>28.858 PPL</code>) both outperform SkipUpdate and Magma on LLaMA-60M Muon.
+    </p>
+
+    <p>
+      These results cover Moonlight Muon on LLaMA-60M / C4 (11,000 steps, peak LR <code>0.003</code>, seed 52). Because LLaMA-130M trains at a 3× smaller peak learning rate (<code>0.001</code>, 20,000 steps), BF16 swamping should be even stronger at 130M. We are currently running the 130M Muon comparison on the same codebase, followed by the 60M AdamW 2×2 precision factorial, and will update the table once those endpoints finish.
+    </p>
+
+    <section class="refs">
+      <h3 style="margin-top:0;">References</h3>
+      <ol>
+        <li>Joo, T., Xia, W., Kim, C., Zhang, M., &amp; Ie, E. (2026). <em>On Surprising Effectiveness of Masking Updates in Adaptive Optimizers</em>. <a href="https://arxiv.org/abs/2602.15322" target="_blank" rel="noreferrer">arXiv:2602.15322</a>.</li>
+        <li>Micikevicius, P., Narang, S., Alben, J., Diamos, G., Elsen, E., Garcia, D., et al. (2017). <em>Mixed Precision Training</em>. <a href="https://arxiv.org/abs/1710.03740" target="_blank" rel="noreferrer">arXiv:1710.03740</a>.</li>
+        <li>Ozkara, K., et al. (2025). <em>Stochastic Rounding for Low-Precision LLM Pretraining</em>. PMLR v258. <a href="https://proceedings.mlr.press/v258/ozkara25b.html" target="_blank" rel="noreferrer">proceedings.mlr.press/v258/ozkara25b</a>.</li>
+        <li>Zhao, J., Zhang, Z., Chen, B., Wang, Z., Anandkumar, A., &amp; Tian, Y. (2024). <em>GaLore: Memory-Efficient LLM Training by Gradient Low-Rank Projection</em>.</li>
+        <li>Liu, J., et al. (2025). <em>Muon is Scalable for LLM Training (Moonlight)</em>. <a href="https://arxiv.org/abs/2502.16982" target="_blank" rel="noreferrer">arXiv:2502.16982</a>.</li>
+      </ol>
+    </section>
+  </main>
+
+  <footer class="post-footer">
+    <div>
+      <a href="../">← Back to Blog</a> · <a href="../../">Qiulin Shang</a>
+    </div>
+    <div>© 2026 Qiulin Shang · Peking University</div>
+  </footer>
+
+  <script>
+  (function() {
+    const root = document.documentElement;
+    const progressEl = document.getElementById('read-progress');
+    window.addEventListener('scroll', () => {
+      const h = Math.max(document.documentElement.scrollHeight - window.innerHeight, 1);
+      progressEl.style.width = Math.min(100, Math.max(0, (window.scrollY / h) * 100)) + '%';
+    }, { passive: true });
+
+    function cssVar(name) {
+      return getComputedStyle(root).getPropertyValue(name).trim();
+    }
+
+    function setupCanvas(canvas) {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const rect = canvas.getBoundingClientRect();
+      const w = rect.width || parseFloat(canvas.getAttribute('width'));
+      const h = rect.height || parseFloat(canvas.getAttribute('height'));
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+      }
+      const ctx = canvas.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      return { ctx, w, h };
+    }
+
+    function mulberry32(seed) {
+      let a = seed >>> 0;
+      return function() {
+        a |= 0; a = a + 0x6D2B79F5 | 0;
+        let t = Math.imul(a ^ a >>> 15, 1 | a);
+        t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+        return ((t ^ t >>> 14) >>> 0) / 4294967296;
+      };
+    }
+
+    // =========================================================
+    // FIGURE 1: Live Animated BF16 Lattice Trap Simulator
+    // =========================================================
+    const latticeCanvas = document.getElementById('lattice-canvas');
+    const lrSlider = document.getElementById('sim-lr');
+    const lrValEl = document.getElementById('sim-lr-val');
+    const playBtn = document.getElementById('sim-play');
+    const stepBtn = document.getElementById('sim-step');
+    const resetBtn = document.getElementById('sim-reset');
+
+    const MAX_STEPS = 32;
+    const GRID_H = 1.0;
+
+    let simState = null;
+    let simPlaying = true;
+    let simTimer = 0;
+
+    function bf16Round(val) {
+      return Math.round(val / GRID_H) * GRID_H;
+    }
+
+    function initSim() {
+      const frac = Number(lrSlider.value) / 100;
+      const dPerStep = (0.19 + (frac - 0.10) * 0.92) * GRID_H;
+      const rngSkip = mulberry32(20261206);
+      const rngSR = mulberry32(991731);
+      simState = {
+        frac,
+        d: dPerStep,
+        step: 0,
+        target: 0,
+        dense: 0,
+        skip: 0,
+        sr: 0,
+        fp32: 0,
+        fp32Quant: 0,
+        lastCoin: null,
+        snapFlash: 0,
+        skipFlash: 0,
+        rngSkip,
+        rngSR,
+      };
+      lrValEl.textContent = frac.toFixed(2) + '×';
+      updateSimMetrics();
+    }
+
+    function advanceSim() {
+      if (!simState) return;
+      if (simState.step >= MAX_STEPS) {
+        initSim();
+        return;
+      }
+      const s = simState;
+      s.step += 1;
+      s.target += s.d;
+
+      const nextDense = bf16Round(s.dense + s.d);
+      if (nextDense === s.dense) s.snapFlash = 1.0;
+      s.dense = nextDense;
+
+      const keep = s.rngSkip() < 0.5;
+      s.lastCoin = keep;
+      if (keep) {
+        const nextSkip = bf16Round(s.skip + 2 * s.d);
+        if (nextSkip !== s.skip) s.skipFlash = 1.0;
+        s.skip = nextSkip;
+      }
+
+      const exactSR = s.sr + s.d;
+      const lo = Math.floor(exactSR / GRID_H) * GRID_H;
+      const probUp = (exactSR - lo) / GRID_H;
+      s.sr = s.rngSR() < probUp ? lo + GRID_H : lo;
+
+      s.fp32 += s.d;
+      s.fp32Quant = bf16Round(s.fp32);
+      updateSimMetrics();
+    }
+
+    function updateSimMetrics() {
+      const s = simState;
+      const denom = Math.max(s.target, 1e-6);
+      const pct = (v) => s.step === 0 ? '0%' : Math.round((v / denom) * 100) + '%';
+      document.getElementById('m-dense').textContent = pct(s.dense);
+      document.getElementById('m-skip').textContent = pct(s.skip);
+      document.getElementById('m-sr').textContent = pct(s.sr);
+      document.getElementById('m-fp32').textContent = pct(s.fp32Quant);
+
+      const dead = s.d < 0.5 * GRID_H;
+      document.getElementById('m-dense-sub').textContent = dead
+        ? `|d|=${s.d.toFixed(2)}h < 0.5h (swamped)`
+        : `|d|=${s.d.toFixed(2)}h ≥ 0.5h (active)`;
+      document.getElementById('m-skip-sub').textContent = s.lastCoin === null
+        ? '50% drop / 50% ×2'
+        : (s.lastCoin ? `Step ${s.step}: HEADS (2× = ${(2*s.d).toFixed(2)}h)` : `Step ${s.step}: TAILS (0× skip)`);
+      document.getElementById('m-sr-sub').textContent = `Step ${s.step}/${MAX_STEPS} · zero extra state`;
+      const resid = s.fp32 - s.fp32Quant;
+      document.getElementById('m-fp32-sub').textContent = `Carry residual: ${(resid >= 0 ? '+' : '') + resid.toFixed(2)}h`;
+    }
+
+    function drawLattice() {
+      if (!simState) return;
+      const { ctx, w, h } = setupCanvas(latticeCanvas);
+      const bg = '#ffffff';
+      const rule = cssVar('--rule');
+      const grid = cssVar('--grid');
+      const ink = cssVar('--ink');
+      const muted = cssVar('--muted');
+      const accent = cssVar('--accent');
+      const red = cssVar('--red');
+      const violet = cssVar('--violet');
+      const slate = cssVar('--slate');
+
+      ctx.clearRect(0, 0, w, h);
+
+      const padL = 148, padR = 28, padT = 48, padB = 34;
+      const plotW = w - padL - padR;
+      const plotH = h - padT - padB;
+      const maxVal = Math.max(10, Math.ceil(simState.d * MAX_STEPS + 1));
+      const xOf = (val) => padL + (val / maxVal) * plotW;
+
+      for (let t = 0; t <= maxVal; t += 1) {
+        const x = xOf(t);
+        ctx.strokeStyle = t % 2 === 0 ? rule : grid;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(x, padT - 6);
+        ctx.lineTo(x, h - padB + 4);
+        ctx.stroke();
+
+        if (t === 0) {
+          const xHalf = xOf(0.5);
+          ctx.save();
+          ctx.setLineDash([3, 3]);
+          ctx.strokeStyle = red;
+          ctx.globalAlpha = 0.45;
+          ctx.beginPath();
+          ctx.moveTo(xHalf, padT - 6);
+          ctx.lineTo(xHalf, h - padB + 4);
+          ctx.stroke();
+          ctx.restore();
+          ctx.fillStyle = red;
+          ctx.font = '600 10px "IBM Plex Mono", monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText('h/2', xHalf, h - padB + 16);
+        }
+
+        if (t === 0 || t === 1 || t === 2 || t % 4 === 0 || t === maxVal) {
+          ctx.fillStyle = muted;
+          ctx.font = '500 10.5px "IBM Plex Mono", monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(t === 0 ? 'w₀' : `−${t}h`, x, h - 10);
+        }
+      }
+
+      ctx.fillStyle = muted;
+      ctx.font = '600 11.5px "IBM Plex Sans", sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(`STEP ${simState.step} / ${MAX_STEPS}   ·   per-step update |d| = ${simState.d.toFixed(2)} h`, padL, 15);
+
+      const tx = xOf(Math.min(simState.target, maxVal));
+      ctx.save();
+      ctx.setLineDash([5, 4]);
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 1.6;
+      ctx.globalAlpha = 0.7;
+      ctx.beginPath();
+      ctx.moveTo(tx, padT - 4);
+      ctx.lineTo(tx, h - padB + 4);
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.fillStyle = accent;
+      ctx.font = '600 10.5px "IBM Plex Mono", monospace';
+      ctx.textAlign = tx < padL + 72 ? 'left' : (tx > w - 85 ? 'right' : 'center');
+      ctx.fillText('Continuous target', tx, 34);
+
+      const tracks = [
+        { label: 'Dense BF16 (1×)', val: simState.dense, color: slate, flash: simState.snapFlash, extra: 'dense' },
+        { label: 'SkipUpdate (0/2)', val: simState.skip, color: red, flash: simState.skipFlash, extra: 'skip' },
+        { label: 'Stochastic Round', val: simState.sr, color: violet, flash: 0, extra: 'sr' },
+        { label: 'FP32 Carry → BF16', val: simState.fp32Quant, color: accent, flash: 0, extra: 'fp32' },
+      ];
+
+      const rowH = plotH / tracks.length;
+      tracks.forEach((tr, idx) => {
+        const cy = padT + rowH * (idx + 0.5);
+
+        ctx.fillStyle = ink;
+        ctx.font = '600 12px "IBM Plex Sans", sans-serif';
+        ctx.textAlign = 'right';
+        ctx.fillText(tr.label, padL - 14, cy + 4);
+
+        ctx.strokeStyle = rule;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(padL, cy);
+        ctx.lineTo(padL + plotW, cy);
+        ctx.stroke();
+
+        const px = xOf(Math.min(tr.val, maxVal));
+        ctx.strokeStyle = tr.color;
+        ctx.lineWidth = 4;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(padL, cy);
+        ctx.lineTo(px, cy);
+        ctx.stroke();
+
+        if (tr.extra === 'dense' && simState.d < 0.5 * GRID_H && simState.step > 0) {
+          const attemptX = xOf(Math.min(tr.val + simState.d, maxVal));
+          ctx.save();
+          ctx.strokeStyle = red;
+          ctx.globalAlpha = 0.28 + 0.55 * simState.snapFlash;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(px + 6, cy - 8);
+          ctx.lineTo(attemptX, cy - 8);
+          ctx.stroke();
+          ctx.fillStyle = red;
+          ctx.font = '600 10px "IBM Plex Mono", monospace';
+          ctx.textAlign = 'left';
+          ctx.fillText('↩ rounded to 0', attemptX + 6, cy - 4);
+          ctx.restore();
+        }
+
+        if (tr.extra === 'skip' && simState.lastCoin !== null) {
+          ctx.save();
+          const badgeX = Math.min(px + 14, padL + plotW - 64);
+          ctx.fillStyle = simState.lastCoin ? red : grid;
+          ctx.globalAlpha = simState.lastCoin ? 0.14 : 0.9;
+          ctx.beginPath();
+          ctx.roundRect(badgeX, cy - 11, 56, 22, 6);
+          ctx.fill();
+          ctx.globalAlpha = 1;
+          ctx.fillStyle = simState.lastCoin ? red : muted;
+          ctx.font = '600 10px "IBM Plex Mono", monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(simState.lastCoin ? '2× LEAP' : '0× SKIP', badgeX + 28, cy + 3.5);
+          ctx.restore();
+        }
+
+        if (tr.extra === 'fp32') {
+          const exactX = xOf(Math.min(simState.fp32, maxVal));
+          ctx.save();
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 2;
+          ctx.globalAlpha = 0.5;
+          ctx.beginPath();
+          ctx.moveTo(px, cy + 12);
+          ctx.lineTo(exactX, cy + 12);
+          ctx.stroke();
+          ctx.fillStyle = accent;
+          ctx.beginPath();
+          ctx.arc(exactX, cy + 12, 3.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+
+        ctx.save();
+        if (tr.flash > 0.05) {
+          ctx.fillStyle = tr.color;
+          ctx.globalAlpha = tr.flash * 0.25;
+          ctx.beginPath();
+          ctx.arc(px, cy, 13 + (1 - tr.flash) * 6, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = tr.color;
+        ctx.beginPath();
+        ctx.arc(px, cy, 6.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = bg;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.restore();
+      });
+
+      if (simState.snapFlash > 0) simState.snapFlash = Math.max(0, simState.snapFlash - 0.06);
+      if (simState.skipFlash > 0) simState.skipFlash = Math.max(0, simState.skipFlash - 0.06);
+    }
+
+    lrSlider.addEventListener('input', () => { initSim(); drawLattice(); });
+    playBtn.addEventListener('click', () => {
+      simPlaying = !simPlaying;
+      playBtn.textContent = simPlaying ? 'Pause' : 'Play';
+      playBtn.classList.toggle('active', simPlaying);
+    });
+    stepBtn.addEventListener('click', () => {
+      simPlaying = false;
+      playBtn.textContent = 'Play';
+      playBtn.classList.remove('active');
+      advanceSim();
+      drawLattice();
+    });
+    resetBtn.addEventListener('click', () => { initSim(); drawLattice(); });
+
+    // =========================================================
+    // FIGURE 2: Real A100 Swamping Cliff (25.3M Coordinates)
+    // =========================================================
+    const A100_POINTS = [
+      { lr: 1.0,  denseHidden: 0.44038, skipHidden: 0.25188, denseDescent: 0.95767, skipDescent: 0.99898 },
+      { lr: 0.5,  denseHidden: 0.65198, skipHidden: 0.44038, denseDescent: 0.76676, skipDescent: 0.95767 },
+      { lr: 0.25, denseHidden: 0.80909, skipHidden: 0.65198, denseDescent: 0.47806, skipDescent: 0.76676 },
+      { lr: 0.1,  denseHidden: 0.91948, skipHidden: 0.84572, denseDescent: 0.21166, skipDescent: 0.39433 },
+    ];
+    let activeLR = 0.1;
+    let cliffAnimating = false;
+    let cliffPhase = 0;
+
+    const CELL_N = 288;
+    const cellRanks = Array.from({ length: CELL_N }, (_, i) => ({
+      idx: i,
+      order: mulberry32(4242 + i * 17)(),
+    })).sort((a, b) => a.order - b.order);
+    const cellRankOf = new Float32Array(CELL_N);
+    cellRanks.forEach((c, rank) => { cellRankOf[c.idx] = (rank + 0.5) / CELL_N; });
+
+    function interpA100(lr) {
+      const pts = [...A100_POINTS].sort((a, b) => a.lr - b.lr);
+      if (lr <= pts[0].lr) return pts[0];
+      if (lr >= pts[pts.length - 1].lr) return pts[pts.length - 1];
+      for (let i = 0; i < pts.length - 1; i++) {
+        if (lr >= pts[i].lr && lr <= pts[i + 1].lr) {
+          const t = (Math.log(lr) - Math.log(pts[i].lr)) / (Math.log(pts[i + 1].lr) - Math.log(pts[i].lr));
+          const lerp = (a, b) => a + (b - a) * t;
+          return {
+            lr,
+            denseHidden: lerp(pts[i].denseHidden, pts[i + 1].denseHidden),
+            skipHidden: lerp(pts[i].skipHidden, pts[i + 1].skipHidden),
+            denseDescent: lerp(pts[i].denseDescent, pts[i + 1].denseDescent),
+            skipDescent: lerp(pts[i].skipDescent, pts[i + 1].skipDescent),
+          };
+        }
+      }
+      return pts[0];
+    }
+
+    const swampCanvas = document.getElementById('swamp-grid-canvas');
+    const descentCanvas = document.getElementById('descent-curve-canvas');
+
+    function drawCliff() {
+      const m = interpA100(activeLR);
+      document.getElementById('cliff-lr-readout').textContent = `LR = ${(activeLR * 0.003).toFixed(5)} (${activeLR.toFixed(2)}×)`;
+      document.getElementById('dense-frozen-pct').textContent = (m.denseHidden * 100).toFixed(1) + '%';
+      document.getElementById('skip-frozen-pct').textContent = (m.skipHidden * 100).toFixed(1) + '%';
+      document.getElementById('cliff-ratio-readout').textContent = `Dense ${(m.denseDescent * 100).toFixed(1)}% · Skip ${(m.skipDescent * 100).toFixed(1)}%`;
+
+      {
+        const { ctx, w, h } = setupCanvas(swampCanvas);
+        ctx.clearRect(0, 0, w, h);
+        const cols = 24, rows = 12, gap = 3;
+        const cw = (w - gap * (cols - 1)) / cols;
+        const ch = (h - 24 - gap * (rows - 1)) / rows;
+        const accent = cssVar('--accent');
+        const red = cssVar('--red');
+        const muted = cssVar('--muted');
+
+        for (let r = 0; r < rows; r++) {
+          for (let c = 0; c < cols; c++) {
+            const rank = cellRankOf[r * cols + c];
+            const x = c * (cw + gap);
+            const y = r * (ch + gap);
+            ctx.fillStyle = rank < m.skipHidden ? '#e2e7f0' : (rank < m.denseHidden ? red : accent);
+            ctx.beginPath();
+            ctx.roundRect(x, y, cw, ch, 2.5);
+            ctx.fill();
+          }
+        }
+        const ly = h - 9;
+        ctx.font = '500 10.5px "IBM Plex Sans", sans-serif';
+        ctx.textAlign = 'left';
+        const items = [
+          { c: accent, t: 'Active in Dense' },
+          { c: red, t: 'Rescued by 2× Skip' },
+          { c: '#e2e7f0', t: 'Swamped to 0' },
+        ];
+        let lx = 0;
+        items.forEach((it) => {
+          ctx.fillStyle = it.c;
+          ctx.fillRect(lx, ly - 8, 9, 9);
+          ctx.fillStyle = muted;
+          ctx.fillText(it.t, lx + 13, ly);
+          lx += ctx.measureText(it.t).width + 26;
+        });
+      }
+
+      {
+        const { ctx, w, h } = setupCanvas(descentCanvas);
+        ctx.clearRect(0, 0, w, h);
+        const padL = 42, padR = 18, padT = 18, padB = 34;
+        const pw = w - padL - padR;
+        const ph = h - padT - padB;
+        const rule = cssVar('--rule');
+        const muted = cssVar('--muted');
+        const ink = cssVar('--ink');
+        const accent = cssVar('--accent');
+        const red = cssVar('--red');
+        const slate = cssVar('--slate');
+
+        const xOf = (lr) => padL + ((Math.log(1.0) - Math.log(lr)) / (Math.log(1.0) - Math.log(0.1))) * pw;
+        const yOf = (val) => padT + (1 - val) * ph;
+
+        [0, 0.25, 0.5, 0.75, 1.0].forEach((g) => {
+          const y = yOf(g);
+          ctx.strokeStyle = rule;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(padL, y);
+          ctx.lineTo(padL + pw, y);
+          ctx.stroke();
+          ctx.fillStyle = muted;
+          ctx.font = '500 10px "IBM Plex Mono", monospace';
+          ctx.textAlign = 'right';
+          ctx.fillText(Math.round(g * 100) + '%', padL - 7, y + 3.5);
+        });
+
+        [1.0, 0.5, 0.25, 0.1].forEach((lr) => {
+          const x = xOf(lr);
+          ctx.fillStyle = muted;
+          ctx.font = '500 10px "IBM Plex Mono", monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(lr + '×', x, h - 14);
+        });
+        ctx.fillStyle = muted;
+        ctx.font = '500 10px "IBM Plex Sans", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('Peak LR → Cosine Tail (log scale)', padL + pw / 2, h - 2);
+
+        ctx.save();
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = accent;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(padL, yOf(1.0));
+        ctx.lineTo(padL + pw, yOf(1.0));
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.beginPath();
+        A100_POINTS.forEach((p, i) => {
+          const x = xOf(p.lr), y = yOf(p.skipDescent);
+          i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+        });
+        for (let i = A100_POINTS.length - 1; i >= 0; i--) {
+          ctx.lineTo(xOf(A100_POINTS[i].lr), yOf(A100_POINTS[i].denseDescent));
+        }
+        ctx.closePath();
+        ctx.fillStyle = red;
+        ctx.globalAlpha = 0.09;
+        ctx.fill();
+        ctx.globalAlpha = 1;
+
+        function drawSeries(key, color) {
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 2.6;
+          ctx.beginPath();
+          A100_POINTS.forEach((p, i) => {
+            const x = xOf(p.lr), y = yOf(p[key]);
+            i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+          });
+          ctx.stroke();
+          A100_POINTS.forEach((p) => {
+            ctx.fillStyle = color;
+            ctx.beginPath();
+            ctx.arc(xOf(p.lr), yOf(p[key]), 4, 0, Math.PI * 2);
+            ctx.fill();
+          });
+        }
+        drawSeries('denseDescent', slate);
+        drawSeries('skipDescent', red);
+
+        const cx = xOf(activeLR);
+        ctx.save();
+        ctx.strokeStyle = ink;
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([2, 3]);
+        ctx.beginPath();
+        ctx.moveTo(cx, padT);
+        ctx.lineTo(cx, padT + ph);
+        ctx.stroke();
+        ctx.restore();
+
+        [{ y: yOf(m.denseDescent), c: slate }, { y: yOf(m.skipDescent), c: red }].forEach((pt) => {
+          ctx.fillStyle = pt.c;
+          ctx.beginPath();
+          ctx.arc(cx, pt.y, 6, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = cssVar('--bg-elev');
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        });
+
+        ctx.font = '600 10.5px "IBM Plex Sans", sans-serif';
+        ctx.textAlign = 'left';
+        ctx.fillStyle = red;
+        ctx.fillText('SkipUpdate 0/2', xOf(0.24), yOf(0.86));
+        ctx.fillStyle = slate;
+        ctx.fillText('Dense BF16', xOf(0.46), yOf(0.56) + 14);
+      }
+    }
+
+    document.querySelectorAll('[data-lr-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        cliffAnimating = false;
+        document.getElementById('cliff-play').classList.remove('active');
+        document.getElementById('cliff-play').textContent = 'Animate Cosine';
+        activeLR = Number(btn.dataset.lrPreset);
+        document.querySelectorAll('[data-lr-preset]').forEach((b) => b.classList.toggle('active', b === btn));
+        drawCliff();
+      });
+    });
+
+    const cliffPlayBtn = document.getElementById('cliff-play');
+    cliffPlayBtn.addEventListener('click', () => {
+      cliffAnimating = !cliffAnimating;
+      cliffPlayBtn.classList.toggle('active', cliffAnimating);
+      cliffPlayBtn.textContent = cliffAnimating ? 'Stop' : 'Animate Cosine';
+      if (cliffAnimating) {
+        cliffPhase = 0;
+        document.querySelectorAll('[data-lr-preset]').forEach((b) => b.classList.remove('active'));
+      }
+    });
+
+    // =========================================================
+    // FIGURE 3: Interactive 2x2 Precision Reversal Slopegraph
+    // =========================================================
+    const revCanvas = document.getElementById('reversal-canvas');
+    const revTooltip = document.getElementById('rev-tooltip');
+    let revMode = 'crossover';
+    let revAnim = 1;
+    let revHovered = null;
+
+    const REV_SERIES = [
+      {
+        id: 'dense',
+        name: 'Dense Muon',
+        bf16PPL: 29.479, bf16NLL: 3.383664,
+        fp32PPL: 28.858, fp32NLL: 3.362385,
+        deltaNote: '−0.02128 NLL with FP32 carry (wins by −0.00303 over Skip)',
+        colorVar: '--accent', width: 3.6, dash: [],
+      },
+      {
+        id: 'skip',
+        name: 'SkipUpdate 50% + Muon',
+        bf16PPL: 29.229, bf16NLL: 3.375152,
+        fp32PPL: 28.946, fp32NLL: 3.365415,
+        deltaNote: 'Flips from −0.00851 (BF16) to +0.00303 (FP32) · Interaction +0.01154',
+        colorVar: '--red', width: 2.8, dash: [],
+      },
+      {
+        id: 'magma',
+        name: 'Magma + Muon (paper)',
+        bf16PPL: 29.320, bf16NLL: 3.378283,
+        fp32PPL: 29.072, fp32NLL: 3.369772,
+        deltaNote: 'Flips from −0.00538 (BF16) to +0.00739 (FP32) · Interaction +0.01277',
+        colorVar: '--amber', width: 2.4, dash: [6, 4],
+      },
+      {
+        id: 'magma4x',
+        name: 'Magma + Muon (4× calib)',
+        bf16PPL: 29.320, bf16NLL: 3.378283,
+        fp32PPL: 28.994, fp32NLL: 3.367106,
+        deltaNote: 'Step-calibrated Magma under FP32 carry: +0.00472 worse than Dense',
+        colorVar: '--amber', width: 1.7, dash: [2, 3],
+      },
+    ];
+
+    let revHitPoints = [];
+
+    function drawReversal() {
+      const { ctx, w, h } = setupCanvas(revCanvas);
+      ctx.clearRect(0, 0, w, h);
+
+      const padL = 78, padR = 78, padT = 44, padB = 36;
+      const pw = w - padL - padR;
+      const ph = h - padT - padB;
+      const rule = cssVar('--rule');
+      const grid = cssVar('--grid');
+      const muted = cssVar('--muted');
+      const ink = cssVar('--ink');
+
+      const minPPL = 28.75, maxPPL = 29.58;
+      const yOf = (ppl) => padT + ((maxPPL - ppl) / (maxPPL - minPPL)) * ph;
+
+      [28.8, 29.0, 29.2, 29.4, 29.6].forEach((p) => {
+        const y = yOf(p);
+        if (y < padT - 4 || y > padT + ph + 4) return;
+        ctx.strokeStyle = grid;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(padL, y);
+        ctx.lineTo(padL + pw, y);
+        ctx.stroke();
+        ctx.fillStyle = muted;
+        ctx.font = '500 11px "IBM Plex Mono", monospace';
+        ctx.textAlign = 'right';
+        ctx.fillText(p.toFixed(1), padL - 12, y + 4);
+      });
+      ctx.fillStyle = muted;
+      ctx.font = '600 10.5px "IBM Plex Sans", sans-serif';
+      ctx.textAlign = 'right';
+      ctx.fillText('Val PPL ↓', padL - 12, padT - 16);
+
+      const xLeft = padL + pw * 0.20;
+      const xRight = padL + pw * 0.80;
+
+      [
+        { x: xLeft, label: 'Pure BF16 Writeback', sub: 'Sub-ULP updates swamped', active: revMode !== 'fp32' },
+        { x: xRight, label: 'FP32 Residual Accumulation', sub: 'Small updates preserved', active: revMode !== 'bf16' },
+      ].forEach((col) => {
+        ctx.save();
+        ctx.globalAlpha = col.active ? 1 : 0.25;
+        ctx.strokeStyle = rule;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(col.x, padT - 6);
+        ctx.lineTo(col.x, padT + ph + 6);
+        ctx.stroke();
+
+        ctx.fillStyle = ink;
+        ctx.font = '700 13px "IBM Plex Sans", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(col.label, col.x, 18);
+        ctx.fillStyle = muted;
+        ctx.font = '400 11px "IBM Plex Sans", sans-serif';
+        ctx.fillText(col.sub, col.x, 33);
+        ctx.restore();
+      });
+
+      revHitPoints = [];
+      const ease = 1 - Math.pow(1 - revAnim, 3);
+
+      REV_SERIES.forEach((s) => {
+        const color = cssVar(s.colorVar);
+        const y1 = yOf(s.bf16PPL);
+        const y2 = yOf(s.fp32PPL);
+        const isHov = revHovered && revHovered.id === s.id;
+        const alpha = revHovered && !isHov ? 0.25 : 1;
+
+        if (revMode === 'crossover') {
+          ctx.save();
+          ctx.globalAlpha = alpha;
+          ctx.strokeStyle = color;
+          ctx.lineWidth = isHov ? s.width + 1.5 : s.width;
+          ctx.setLineDash(s.dash);
+          const curX = xLeft + (xRight - xLeft) * ease;
+          const midX = (xLeft + curX) / 2;
+          const curY = y1 + (y2 - y1) * ease;
+          ctx.beginPath();
+          ctx.moveTo(xLeft, y1);
+          ctx.bezierCurveTo(midX, y1, midX, curY, curX, curY);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        if (s.id !== 'magma4x') {
+          const showL = revMode !== 'fp32';
+          ctx.save();
+          ctx.globalAlpha = showL ? alpha : 0.15;
+          ctx.fillStyle = color;
+          ctx.beginPath();
+          ctx.arc(xLeft, y1, isHov ? 7 : 5.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+
+          ctx.fillStyle = color;
+          ctx.font = '600 11.5px "IBM Plex Mono", monospace';
+          ctx.textAlign = 'right';
+          const lLabel = s.id === 'dense' ? `Dense  ${s.bf16PPL.toFixed(3)}` :
+                         s.id === 'skip'  ? `Skip   ${s.bf16PPL.toFixed(3)}` :
+                                            `Magma  ${s.bf16PPL.toFixed(3)}`;
+          ctx.fillText(lLabel, xLeft - 12, y1 + 4);
+          ctx.restore();
+          if (showL) revHitPoints.push({ x: xLeft, y: y1, side: 'BF16', s });
+        }
+
+        const showR = revMode !== 'bf16' && ease > 0.7;
+        ctx.save();
+        ctx.globalAlpha = showR ? alpha : 0.15;
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(xRight, y2, isHov ? 7.5 : (s.id === 'dense' ? 6.5 : 5.2), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        ctx.fillStyle = color;
+        ctx.font = (s.id === 'dense' ? '700' : '600') + ' 11.5px "IBM Plex Mono", monospace';
+        ctx.textAlign = 'left';
+        const rYOff = s.id === 'magma' ? -2 : (s.id === 'magma4x' ? 4 : (s.id === 'dense' ? 6 : 3));
+        const rLabel = s.id === 'dense'   ? `${s.fp32PPL.toFixed(3)}  Dense ★` :
+                       s.id === 'skip'    ? `${s.fp32PPL.toFixed(3)}  Skip` :
+                       s.id === 'magma'   ? `${s.fp32PPL.toFixed(3)}  Magma` :
+                                            `${s.fp32PPL.toFixed(3)}  Magma (4×)`;
+        ctx.fillText(rLabel, xRight + 12, y2 + rYOff);
+        ctx.restore();
+        if (showR) revHitPoints.push({ x: xRight, y: y2, side: 'FP32', s });
+      });
+
+      if (revMode === 'crossover' && ease > 0.85) {
+        const cx = (xLeft + xRight) / 2;
+        const cy = yOf(29.18);
+        ctx.save();
+        ctx.fillStyle = cssVar('--bg-elev');
+        ctx.strokeStyle = rule;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(cx - 88, cy - 18, 176, 36, 9);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = ink;
+        ctx.font = '700 11px "IBM Plex Sans", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('SIGN REVERSAL', cx, cy - 2);
+        ctx.fillStyle = muted;
+        ctx.font = '500 10.5px "IBM Plex Mono", monospace';
+        ctx.fillText('Interaction +0.0115 to +0.0128', cx, cy + 12);
+        ctx.restore();
+      }
+    }
+
+    document.querySelectorAll('[data-rev-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        revMode = btn.dataset.revMode;
+        document.querySelectorAll('[data-rev-mode]').forEach((b) => b.classList.toggle('active', b === btn));
+        revAnim = revMode === 'crossover' ? 0.05 : 1;
+        drawReversal();
+      });
+    });
+
+    revCanvas.addEventListener('pointermove', (e) => {
+      const rect = revCanvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      let hit = null, bestD = 22;
+      revHitPoints.forEach((pt) => {
+        const d = Math.hypot(mx - pt.x, my - pt.y);
+        if (d < bestD) { bestD = d; hit = pt; }
+      });
+      if (hit) {
+        revHovered = hit.s;
+        revTooltip.style.opacity = '1';
+        revTooltip.style.left = Math.min(rect.width - 235, Math.max(12, hit.x + 14)) + 'px';
+        revTooltip.style.top = Math.max(10, hit.y - 36) + 'px';
+        const ppl = hit.side === 'BF16' ? hit.s.bf16PPL : hit.s.fp32PPL;
+        const nll = hit.side === 'BF16' ? hit.s.bf16NLL : hit.s.fp32NLL;
+        revTooltip.innerHTML = `<strong>${hit.s.name}</strong> (${hit.side})<br>PPL: <code>${ppl.toFixed(3)}</code> · NLL: <code>${nll.toFixed(5)}</code><br><span style="color:var(--muted)">${hit.s.deltaNote}</span>`;
+      } else {
+        revHovered = null;
+        revTooltip.style.opacity = '0';
+      }
+      drawReversal();
+    });
+    revCanvas.addEventListener('pointerleave', () => {
+      revHovered = null;
+      revTooltip.style.opacity = '0';
+      drawReversal();
+    });
+
+    // =========================================================
+    // FIGURE 4: Mechanism Ladder + Predictive KL Noise View
+    // =========================================================
+    const ladderCanvas = document.getElementById('ladder-canvas');
+    let ladView = 'ppl';
+    let ladAnim = 0;
+
+    const LADDER_DATA = [
+      { label: 'Dense Muon (BF16)', ppl: 29.479, gain: 0.00000, color: '--slate' },
+      { label: 'Magma + Muon (BF16)', ppl: 29.320, gain: 0.00538, color: '--amber' },
+      { label: 'SkipUpdate 50% (BF16)', ppl: 29.229, gain: 0.00851, color: '--red' },
+      { label: 'Mean-Matched Midpoint', ppl: 29.119, gain: 0.01228, color: '--green' },
+      { label: 'Dense Stochastic Rounding', ppl: 28.986, gain: 0.01687, color: '--violet' },
+      { label: 'Dense FP32 Accumulation', ppl: 28.858, gain: 0.02128, color: '--accent' },
+    ];
+
+    function drawLadder() {
+      const { ctx, w, h } = setupCanvas(ladderCanvas);
+      ctx.clearRect(0, 0, w, h);
+
+      const ink = cssVar('--ink');
+      const muted = cssVar('--muted');
+      const rule = cssVar('--rule');
+      const grid = cssVar('--grid');
+      const ease = 1 - Math.pow(1 - Math.min(1, ladAnim), 3);
+
+      if (ladView === 'ppl') {
+        const padL = 200, padR = 136, padT = 22, padB = 28;
+        const pw = w - padL - padR;
+        const ph = h - padT - padB;
+        const rowH = ph / LADDER_DATA.length;
+        const maxGain = 0.0235;
+
+        [0, 0.005, 0.010, 0.015, 0.020].forEach((g) => {
+          const x = padL + (g / maxGain) * pw;
+          ctx.strokeStyle = grid;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(x, padT - 4);
+          ctx.lineTo(x, padT + ph);
+          ctx.stroke();
+          ctx.fillStyle = muted;
+          ctx.font = '500 10px "IBM Plex Mono", monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(g === 0 ? '0' : `−${g.toFixed(3)}`, x, h - 8);
+        });
+
+        LADDER_DATA.forEach((d, idx) => {
+          const y = padT + idx * rowH;
+          const bh = Math.min(26, rowH - 12);
+          const by = y + (rowH - bh) / 2;
+          const color = cssVar(d.color);
+          const bw = Math.max(4, (d.gain / maxGain) * pw * ease);
+
+          ctx.fillStyle = idx >= 3 ? ink : muted;
+          ctx.font = (idx === 5 || idx === 3 ? '700' : '500') + ' 12.5px "IBM Plex Sans", sans-serif';
+          ctx.textAlign = 'right';
+          ctx.fillText(d.label, padL - 12, by + bh / 2 + 4);
+
+          ctx.fillStyle = color;
+          ctx.beginPath();
+          ctx.roundRect(padL, by, bw, bh, [0, 6, 6, 0]);
+          ctx.fill();
+
+          ctx.fillStyle = ink;
+          ctx.font = '600 11.5px "IBM Plex Mono", monospace';
+          ctx.textAlign = 'left';
+          ctx.fillText(`${d.ppl.toFixed(3)} PPL`, padL + bw + 10, by + bh / 2 + 4);
+        });
+      } else {
+        const padL = 70, padR = 36, padT = 36, padB = 46;
+        const pw = w - padL - padR;
+        const ph = h - padT - padB;
+        const red = cssVar('--red');
+        const green = cssVar('--green');
+        const accent = cssVar('--accent');
+
+        const bars = [
+          { group: 'Peak LR (0.003)', skip: 100, mid: 6.1 },
+          { group: 'Tail LR (0.0003)', skip: 100, mid: 25.0 },
+          { group: '1st-Order Loss Var', skip: 100, mid: 0.03 },
+          { group: 'Validation NLL Gain', skip: 100, mid: 144.3 },
+        ];
+        const maxV = 155;
+        const yOf = (v) => padT + (1 - v / maxV) * ph;
+
+        [0, 50, 100, 144].forEach((v) => {
+          const y = yOf(v);
+          ctx.strokeStyle = v === 100 ? rule : grid;
+          ctx.lineWidth = v === 100 ? 1.5 : 1;
+          ctx.beginPath();
+          ctx.moveTo(padL, y);
+          ctx.lineTo(padL + pw, y);
+          ctx.stroke();
+          ctx.fillStyle = muted;
+          ctx.font = '500 10.5px "IBM Plex Mono", monospace';
+          ctx.textAlign = 'right';
+          ctx.fillText(v + '%', padL - 10, y + 4);
+        });
+
+        const gw = pw / bars.length;
+        bars.forEach((b, i) => {
+          const cx = padL + gw * (i + 0.5);
+          const bw = Math.min(34, gw * 0.25);
+
+          const hSkip = (b.skip / maxV) * ph * ease;
+          ctx.fillStyle = red;
+          ctx.globalAlpha = 0.82;
+          ctx.beginPath();
+          ctx.roundRect(cx - bw - 4, padT + ph - hSkip, bw, hSkip, [5, 5, 0, 0]);
+          ctx.fill();
+          ctx.globalAlpha = 1;
+
+          const hMid = Math.max(3, (b.mid / maxV) * ph * ease);
+          ctx.fillStyle = i === 3 ? accent : green;
+          ctx.beginPath();
+          ctx.roundRect(cx + 4, padT + ph - hMid, bw, hMid, [5, 5, 0, 0]);
+          ctx.fill();
+
+          ctx.fillStyle = ink;
+          ctx.font = '700 11px "IBM Plex Mono", monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(b.mid < 1 ? '<0.03%' : b.mid.toFixed(1) + '%', cx + 4 + bw / 2, padT + ph - hMid - 7);
+
+          ctx.fillStyle = ink;
+          ctx.font = '600 11.5px "IBM Plex Sans", sans-serif';
+          ctx.fillText(b.group, cx, h - 18);
+        });
+
+        ctx.fillStyle = muted;
+        ctx.font = '500 11px "IBM Plex Sans", sans-serif';
+        ctx.textAlign = 'left';
+        ctx.fillText('Normalized to SkipUpdate = 100%  ·  Red = SkipUpdate 0/2   Green/Blue = Mean-Matched Midpoint', padL, 18);
+      }
+    }
+
+    document.querySelectorAll('[data-lad-view]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        ladView = btn.dataset.ladView;
+        document.querySelectorAll('[data-lad-view]').forEach((b) => b.classList.toggle('active', b === btn));
+        ladAnim = 0.05;
+      });
+    });
+
+    function redrawAll() {
+      drawLattice();
+      drawCliff();
+      drawReversal();
+      drawLadder();
+    }
+
+    initSim();
+    redrawAll();
+
+    if ('IntersectionObserver' in window) {
+      const obs = new IntersectionObserver((entries) => {
+        entries.forEach((e) => {
+          if (!e.isIntersecting) return;
+          if (e.target.id === 'fig-reversal' && revAnim >= 1) revAnim = 0.05;
+          if (e.target.id === 'fig-ladder' && ladAnim === 0) ladAnim = 0.05;
+        });
+      }, { threshold: 0.25 });
+      obs.observe(document.getElementById('fig-reversal'));
+      obs.observe(document.getElementById('fig-ladder'));
+    } else {
+      ladAnim = 1;
+    }
+
+    let lastTs = performance.now();
+    function tick(now) {
+      const dt = Math.min(0.05, (now - lastTs) / 1000);
+      lastTs = now;
+
+      if (simPlaying) {
+        simTimer += dt;
+        if (simTimer >= 0.42) {
+          simTimer = 0;
+          advanceSim();
+        }
+      }
+      drawLattice();
+
+      if (cliffAnimating) {
+        cliffPhase = (cliffPhase + dt * 0.22) % 1;
+        activeLR = 0.1 + 0.9 * 0.5 * (1 + Math.cos(Math.PI * cliffPhase));
+        drawCliff();
+      }
+
+      if (revAnim < 1) {
+        revAnim = Math.min(1, revAnim + dt * 1.45);
+        drawReversal();
+      }
+
+      if (ladAnim > 0 && ladAnim < 1) {
+        ladAnim = Math.min(1, ladAnim + dt * 1.5);
+        drawLadder();
+      }
+
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+
+    window.addEventListener('resize', redrawAll);
+  })();
+  </script>
+</body>
+</html>

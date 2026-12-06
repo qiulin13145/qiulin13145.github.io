@@ -13,7 +13,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Caveat:wght@500;600&family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600;9..40,700&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=20260929-paper-tags-v2" />
+  <link rel="stylesheet" href="styles.css?v=20261206-blog-v1" />
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -35,6 +35,7 @@
         <a class="nav-link" href="#about">About</a>
         <a class="nav-link" href="#education">Education</a>
         <a class="nav-link" href="#research">Research</a>
+        <a class="nav-link" href="#blog">Blog</a>
       </nav>
 
       <a class="talk-button magnetic" href="mailto:qiulin.shang@stu.pku.edu.cn">Let&apos;s talk</a>
@@ -274,6 +275,79 @@
               <p class="ongoing-note handwritten">Currently exploring → how to make algorithm discovery scale.</p>
             </div>
           </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section-shell blog-section" id="blog">
+      <div class="container">
+        <div class="section-title-row reveal">
+          <div>
+            <p class="section-kicker">Blog</p>
+            <h2>Research notes &amp; essays</h2>
+          </div>
+          <div class="blog-header-right">
+            <p class="handwritten section-whisper">Digging past the headline.</p>
+            <a class="blog-all-link" href="blog/">All posts ↗</a>
+          </div>
+        </div>
+
+        <div class="blog-grid">
+          <a class="blog-card tilt-card reveal" href="blog/bf16-skipupdate/" data-delay="60">
+            <div class="blog-card-body">
+              <div class="blog-card-meta">
+                <span class="blog-date">December 2026</span>
+                <span class="blog-sep">·</span>
+                <span class="blog-readtime">8 min read</span>
+              </div>
+              <h3>Why Dropping Half the Updates Works in Pure BF16</h3>
+              <p class="blog-excerpt">
+                Randomly skipping 50% of parameter updates and doubling the rest improves Muon pretraining on LLaMA-60M when model weights are updated directly in BF16.
+                Restoring FP32 error accumulation reverses both SkipUpdate and Magma.
+              </p>
+              <div class="blog-card-footer">
+                <div class="paper-tags" aria-label="Post topics">
+                  <span>BF16 Precision</span>
+                  <span>Muon</span>
+                  <span>Magma / SkipUpdate</span>
+                  <span>Interactive</span>
+                </div>
+                <span class="blog-cta">Read interactive essay <span>→</span></span>
+              </div>
+            </div>
+            <div class="blog-card-preview" aria-hidden="true">
+              <svg viewBox="0 0 280 170" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <rect width="280" height="170" rx="14" fill="url(#bp-bg)" />
+                <line x1="56" y1="34" x2="56" y2="136" stroke="#d5dff5" stroke-dasharray="3 3" />
+                <line x1="224" y1="34" x2="224" y2="136" stroke="#d5dff5" stroke-dasharray="3 3" />
+                <text x="56" y="24" text-anchor="middle" fill="#66708a" font-size="10" font-family="DM Sans, sans-serif" font-weight="600">Pure BF16</text>
+                <text x="224" y="24" text-anchor="middle" fill="#2148be" font-size="10" font-family="DM Sans, sans-serif" font-weight="700">FP32 Accum</text>
+                <!-- Magma line -->
+                <path d="M56 76 C125 76, 155 100, 224 100" stroke="#9ea8c2" stroke-width="2" stroke-dasharray="4 3" />
+                <!-- SkipUpdate line -->
+                <path d="M56 90 C125 90, 155 112, 224 112" stroke="#d9534f" stroke-width="2.3" />
+                <!-- Dense Muon crossing over to win -->
+                <path d="M56 54 C125 54, 155 128, 224 128" stroke="#2148be" stroke-width="3" />
+                <circle cx="56" cy="54" r="4.5" fill="#2148be" />
+                <circle cx="224" cy="128" r="5" fill="#2148be" stroke="#ffffff" stroke-width="2" />
+                <circle cx="56" cy="90" r="4.5" fill="#d9534f" />
+                <circle cx="224" cy="112" r="4.5" fill="#d9534f" />
+                <circle cx="56" cy="76" r="3.5" fill="#9ea8c2" />
+                <circle cx="224" cy="100" r="3.5" fill="#9ea8c2" />
+                <text x="44" y="57" text-anchor="end" fill="#2148be" font-size="9.5" font-family="ui-monospace, monospace" font-weight="600">29.48</text>
+                <text x="44" y="93" text-anchor="end" fill="#d9534f" font-size="9.5" font-family="ui-monospace, monospace" font-weight="600">29.23</text>
+                <text x="235" y="131" text-anchor="start" fill="#2148be" font-size="9.5" font-family="ui-monospace, monospace" font-weight="700">28.86</text>
+                <text x="235" y="114" text-anchor="start" fill="#d9534f" font-size="9.5" font-family="ui-monospace, monospace" font-weight="600">28.95</text>
+                <text x="140" y="155" text-anchor="middle" fill="#66708a" font-size="9.5" font-family="DM Sans, sans-serif">60M Muon PPL ↓ · sign reversal under FP32 carry</text>
+                <defs>
+                  <linearGradient id="bp-bg" x1="0" y1="0" x2="280" y2="170" gradientUnits="userSpaceOnUse">
+                    <stop stop-color="#f6f9ff" />
+                    <stop offset="1" stop-color="#f2efff" />
+                  </linearGradient>
+                </defs>
+              </svg>
+            </div>
+          </a>
         </div>
       </div>
     </section>
